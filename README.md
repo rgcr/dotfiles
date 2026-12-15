@@ -19,6 +19,10 @@ curl -fLo ~/.vim/autoload/plug.vim --create-dirs \
   https://raw.githubusercontent.com/junegunn/vim-plug/master/plug.vim
 ```
 
+### Neovim
+
+Neovim requires Git; its plugin manager installs automatically on first launch.
+
 ### [`antidote`](https://github.com/mattmc3/antidote) for ZSH
 
 - macOS: `brew install antidote`
@@ -68,6 +72,35 @@ Run `./deploy.sh` with no parameters to show usage.
 ---
 
 ## Notes
+
+### Hammerspoon 2
+
+```bash
+brew install --cask hammerspoon/tap/hammerspoon2
+./deploy.sh install --packages hammerspoon2
+```
+
+The JavaScript config lives in `hammerspoon2/.config/Hammerspoon2/` and links to
+`~/.config/Hammerspoon2/`. Grant Hammerspoon 2 Accessibility access in macOS.
+Run only one Hammerspoon version at a time; both bind the same shortcuts.
+
+- `Ctrl+.` then an app key: focus an app; then `.`: previous window.
+- `Ctrl+.` then `Space`, or `Cmd+Ctrl+Option+Space`: search windows.
+- `Ctrl+.` then `r`: run `~/.local/bin/spacesctl arrange` asynchronously.
+- `Cmd+Shift+1–9`: move the focused window to that desktop without following it.
+- `Cmd+Ctrl+Option+r`: reload the config.
+
+To free `Cmd+Shift+3/4/5`, remap screenshots in **System Settings → Keyboard →
+Keyboard Shortcuts → Screenshots** to `Cmd+Ctrl+Option+3/4/5` (screen / selection /
+toolbar). These macOS settings are separate from Stow deployment. Destination
+desktops must already exist; fullscreen and all-desktop windows cannot be moved.
+
+Edit `~/.config/spacesctl/config.toml` to change desktop assignments. The shortcut
+and CLI share that layout. The native alternative is commented out in `arrange.js`
+for reference and is not loaded.
+
+The Lua `hammerspoon` package remains available for rollback: quit Hammerspoon 2
+and open Hammerspoon. Enable only the chosen version in Login Items.
 
 ### `i3-hibernate` config requires `sudo` privileges
 

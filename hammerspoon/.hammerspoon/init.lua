@@ -54,10 +54,12 @@ hs.hotkey.bind({"cmd"}, "q", function()
     if win then win:close() end
 end)
 
--- Focus on spceficic apps
+-- Focus on spceficic apps (For AppHydra mod)
 local app_bindings = {
     ["return"] = "iTerm",
-    ["."] = "iTerm",
+    ["/"] = "iTerm",
+    -- ["."] = "iTerm",
+    [","] = "Herdr",
     -- [","] = "iTerm",
     f = "Firefox",
     h = "Herdr",
@@ -152,6 +154,31 @@ local app_hydra = require("app_hydra").setup(prefix_apps)
 hs.hotkey.bind({"ctrl"}, ".", function()
   app_hydra.show()
 end)
+
+-- Ctrl+., then r arranges windows using the spacesctl config.
+do
+  local arrangeTask
+  app_hydra.bind("r", function()
+    if arrangeTask then return end
+
+    arrangeTask = hs.task.new(
+      os.getenv("HOME") .. "/.local/bin/spacesctl",
+      function(code, stdout, stderr)
+        arrangeTask = nil
+        hs.alert.show(code == 0
+          and "Windows arranged"
+          or "Arrange failed — see Console")
+        if code ~= 0 then print(stderr) end
+      end,
+      { "arrange" }
+    )
+
+    if not arrangeTask or not arrangeTask:start() then
+      arrangeTask = nil
+      hs.alert.show("Could not start spacesctl")
+    end
+  end)
+end
 
 -- Ctrl+., then . toggles the two most recently focused real windows.
 do

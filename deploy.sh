@@ -108,7 +108,7 @@ common=(
     ag emacs git kitty mise nvim ranger ripgrep scripts snippets
     tmux uctags vim yazi zsh
 )
-mac=(hammerspoon herdr skhd slate)
+mac=(hammerspoon hammerspoon2 herdr skhd slate)
 linux=(i3 mate rofi sway swaync systemd waybar wofi)
 allowed=("${common[@]}" "${mac[@]}" "${linux[@]}")
 

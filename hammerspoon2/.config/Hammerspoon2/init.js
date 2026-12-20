@@ -4,6 +4,9 @@
 
 hs.ipc.start();
 if (!hs.permissions.checkAccessibility()) hs.permissions.requestAccessibility();
+// Carry the shortcut's confirmation across reloads, but not app restarts.
+const confirmReload = hs.userdefaults.get("reloadShortcutPID") === hs.appinfo.pid;
+hs.userdefaults.clear("reloadShortcutPID");
 
 // ── Keys and apps ─────────────────────────────────────────────
 
@@ -58,7 +61,10 @@ for (const [key, name] of Object.entries(apps)) {
 // ── System and window shortcuts ───────────────────────────────
 
 // Hyper+R reloads this config; Hyper+L locks the screen.
-hs.hotkey.bind(hyper, "r", () => hs.reload());
+hs.hotkey.bind(hyper, "r", () => {
+  hs.userdefaults.set("reloadShortcutPID", hs.appinfo.pid);
+  hs.reload();
+});
 hs.hotkey.bind(hyper, "l", () => hs.power.lockScreen());
 
 // Cmd+Q closes a window; Cmd+Shift+Q quits the app.
@@ -198,3 +204,4 @@ hs.onShutdown = () => {
 };
 
 console.log("Hammerspoon 2 shortcuts loaded");
+if (confirmReload) alert("Hammerspoon config reloaded");

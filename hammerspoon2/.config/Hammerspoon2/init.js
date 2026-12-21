@@ -81,7 +81,7 @@ for (const [key, direction] of [["left", "previous"], ["right", "next"]]) {
 
 // ── Move focused window · Cmd+Shift+1–9 ────────────────────────
 
-// macOS screenshot shortcuts must use Hyper+3/4/5; see README.
+// macOS screenshot shortcuts must use Hyper+3/4/5.
 // Send the window to an existing desktop without following it.
 async function moveWindowToDesktop(number) {
   const window = hs.window.focusedWindow();

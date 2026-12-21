@@ -134,7 +134,7 @@ export default class Spaces extends View {
   }
 
   restoreSession(cx) {
-    if (checking() || !shared("session.autoRestore") || this.sessionBusy) return;
+    if (checking() || this.sessionBusy) return;
     if (!machines().some(m => m.name === null && m.layout === "ready")) return;
     this.sessionCommand("auto-restore", cx);
   }
@@ -145,7 +145,13 @@ export default class Spaces extends View {
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const result = await exec("hctl", ["session", action], { timeout: 180000 });
+        let helper = "hctl";
+        if (action === "auto-restore") {
+          const found = await exec("sh", ["-c", "command -v hctl"], { timeout: 5000 });
+          helper = found.stdout.trim();
+          if (found.code !== 0 || !helper) return;
+        }
+        const result = await exec(helper, ["session", action], { timeout: 180000 });
         const data = JSON.parse(result.stdout);
         if (result.code !== 0 || data.error) throw new Error(data.error || result.stderr);
         this.sessionError = "";
@@ -161,9 +167,10 @@ export default class Spaces extends View {
         if (action === "save" || message !== this.sessionError)
           notify({title: action === "save" ? "Could not save session" : "Auto-restore needs attention", body: message, level: "error"});
         this.sessionError = message;
+      } finally {
+        this.sessionBusy = false;
+        cx.notify();
       }
-      this.sessionBusy = false;
-      cx.notify();
     });
   }
 
@@ -670,19 +677,8 @@ export default class Spaces extends View {
         .children(rows))
       .when(!collapsed, el => el.child(div().mx(12).h(1).flex_none().bg(t.border)))
       .when(!collapsed, el => el.child(h_flex().px(10).h(36).gap(1).flex_none().items_center()
-        .child(h_flex().id("sidebar-auto-restore").h(24).px(3).gap(5).flex_none().items_center().rounded(4).cursor_pointer()
-          .text_size(9).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
-          .tooltip(`Auto-restore ${shared("session.autoRestore") ? "on" : "off"} · Resume the latest saved session after recovery. Saving stays manual.`)
-          .on_click((_e, cx) => {
-            setShared("session.autoRestore", !shared("session.autoRestore"));
-            this.restoreSession(cx); cx.notify();
-          }).child("Auto")
-          .child(h_flex().w(24).h(14).px(2).flex_none().items_center().rounded(7)
-            .bg(shared("session.autoRestore") ? t.accent : t.border)
-            .when(Boolean(shared("session.autoRestore")), el => el.justify_end())
-            .child(div().size(10).rounded(5).bg(t.foreground))))
         .child(div().h(24).px(4).flex_none().flex().items_center().justify_center().text_size(9).rounded(4).border(1).border_color(t.chrome).cursor_pointer().text_color(this.sessionBusy ? t.dim : t.muted)
-          .tooltip("Save the current session")
+          .tooltip("Save the current session for automatic recovery")
           .hover(s => s.bg(t.hover).border_color(t.border).text_color(t.foreground))
           .on_click((_e, cx) => this.sessionCommand("save", cx)).child("Save"))
         .child(div().h(24).px(4).flex_none().flex().items_center().justify_center().text_size(9).rounded(4).border(1).border_color(t.chrome).cursor_pointer().text_color(t.muted)

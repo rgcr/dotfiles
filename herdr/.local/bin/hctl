@@ -1,603 +1,2061 @@
 #!/usr/bin/env python3
-"""Controls for Herdr App: saved sessions and pane resizing."""
+"""Save and restore Herdr App/TUI sessions and resize App panes.
+
+Examples:
+    hctl session restore --apply
+    hctl session save --tui --session default
+    hctl session restore --tui --session default -i
+"""
+
 import argparse
 import copy
 import datetime as dt
 import fcntl
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
+from pathlib import Path
 
 HOME = Path.home()
-STATE = Path(os.environ.get('HERDR_SESSION_DIR', HOME / '.local/state/herdr-app-sessions'))
-UUID = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
-SHELLS = {'zsh', 'bash', 'fish', 'sh', 'nu', 'dash'}
+STATE = Path(
+    os.environ.get(
+        "HERDR_SESSION_DIR", HOME / ".local/state/herdr-app-sessions"
+    )
+)
+UUID = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+SHELLS = {"zsh", "bash", "fish", "sh", "nu", "dash"}
 
-class SessionError(Exception): pass
+
+class SessionError(Exception):
+    pass
+
 
 def command(args):
     p = subprocess.run(args, capture_output=True, text=True, timeout=20)
-    if p.returncode: raise SessionError(p.stderr.strip() or 'Command failed: ' + args[0])
+    if p.returncode:
+        raise SessionError(p.stderr.strip() or "Command failed: " + args[0])
     return p.stdout
 
+
 def rpc(method, params=None):
-    request = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params or {}}
-    p = subprocess.run([os.environ.get('HERDR_CORE_BIN', 'herdr-core'), 'connect'],
-                       input=json.dumps(request)+'\n', capture_output=True, text=True, timeout=30)
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params or {},
+    }
+    p = subprocess.run(
+        [os.environ.get("HERDR_CORE_BIN", "herdr-core"), "connect"],
+        input=json.dumps(request) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     for line in p.stdout.splitlines():
-        try: response = json.loads(line)
-        except ValueError: continue
-        if response.get('id') == 1:
-            if 'error' in response: raise SessionError(str(response['error']))
-            return response.get('result')
-    raise SessionError(p.stderr.strip() or 'Core did not answer ' + method)
+        try:
+            response = json.loads(line)
+        except ValueError:
+            continue
+        if response.get("id") == 1:
+            if "error" in response:
+                raise SessionError(str(response["error"]))
+            return response.get("result")
+    raise SessionError(p.stderr.strip() or "Core did not answer " + method)
+
 
 def atomic_json(path, data):
-    path = Path(path); path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, temp = tempfile.mkstemp(dir=path.parent, prefix='.saving-')
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".saving-")
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, 'w') as f:
-            json.dump(data, f, indent=2); f.write('\n'); f.flush(); os.fsync(f.fileno())
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(temp, path)
     finally:
-        if os.path.exists(temp): os.unlink(temp)
+        if os.path.exists(temp):
+            os.unlink(temp)
+
 
 def read_json(path, fallback=None):
-    try: return json.loads(Path(path).read_text())
-    except FileNotFoundError: return fallback
+    try:
+        return json.loads(Path(path).read_text())
+    except FileNotFoundError:
+        return fallback
+
 
 def prune_snapshots():
     # Save filenames start with an ISO timestamp, so lexical order is chronological.
-    archives = sorted((STATE / 'snapshots').glob('*.json'), key=lambda p: p.name, reverse=True)
+    archives = sorted(
+        (STATE / "snapshots").glob("*.json"), key=lambda p: p.name, reverse=True
+    )
     for archive in archives[3:]:
         archive.unlink()
+    active = read_json(STATE / "restored.json", {}).get("snapshots", {})
+    retained = {read_json(p)["id"] for p in archives[:3]}
+    atomic_json(
+        STATE / "restored.json",
+        {"snapshots": {k: v for k, v in active.items() if k in retained}},
+    )
+
 
 def saved_snapshots():
-    snapshots = [read_json(p) for p in sorted((STATE/'snapshots').glob('*.json'), reverse=True)]
-    latest = read_json(STATE/'latest.json')
+    snapshots = [
+        read_json(p)
+        for p in sorted((STATE / "snapshots").glob("*.json"), reverse=True)
+    ]
+    latest = read_json(STATE / "latest.json")
     # A restored snapshot's active copy tracks its new terminal addresses.
     if latest:
-        snapshots = [latest if s['id'] == latest['id'] else s for s in snapshots]
-        if not any(s['id'] == latest['id'] for s in snapshots): snapshots.append(latest)
-    return sorted(snapshots, key=lambda s: s['saved_at'], reverse=True)
+        snapshots = [
+            latest if s["id"] == latest["id"] else s for s in snapshots
+        ]
+        if not any(s["id"] == latest["id"] for s in snapshots):
+            snapshots.append(latest)
+    active = read_json(STATE / "restored.json", {}).get("snapshots", {})
+    return sorted(
+        [active.get(s["id"], s) for s in snapshots],
+        key=lambda s: s["saved_at"],
+        reverse=True,
+    )
+
 
 def selected_snapshot(snapshot_id=None):
-    if snapshot_id is None: return read_json(STATE/'latest.json')
+    if snapshot_id is None:
+        latest = read_json(STATE / "latest.json")
+        if not latest:
+            return None
+        snapshot_id = latest["id"]
     for s in saved_snapshots():
-        if s['id'] == snapshot_id: return s
-    raise SessionError('That snapshot is no longer available. Reopen the session selector.')
+        if s["id"] == snapshot_id:
+            return s
+    raise SessionError(
+        "That snapshot is no longer available. Reopen the session selector."
+    )
+
 
 def boot_id():
-    if sys.platform == 'darwin': return command(['/usr/sbin/sysctl', '-n', 'kern.boottime']).strip()
-    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    if sys.platform == "darwin":
+        return command(["/usr/sbin/sysctl", "-n", "kern.boottime"]).strip()
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
 
 def process_birth(pid):
-    if not pid: return None
+    if not pid:
+        return None
     try:
-        p = subprocess.run(['ps', '-p', str(pid), '-o', 'lstart='], capture_output=True, text=True,
-                           env={**os.environ, 'TZ': 'UTC', 'LC_ALL': 'C'}, timeout=5)
+        p = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
+            timeout=5,
+        )
         return p.stdout.strip() if p.returncode == 0 else None
-    except SessionError: return None
+    except SessionError:
+        return None
+
 
 def leaves(document):
     def walk(node, space, tab):
-        content = node.get('content') or {}
-        if content.get('terminal'): yield space, tab, node, content['terminal']
-        for child in node.get('children', []): yield from walk(child, space, tab)
-    for space in document.get('spaces', []):
-        for tab in space.get('tabs', []): yield from walk(tab.get('root', {}), space, tab)
+        content = node.get("content") or {}
+        if content.get("terminal"):
+            yield space, tab, node, content["terminal"]
+        for child in node.get("children", []):
+            yield from walk(child, space, tab)
+
+    for space in document.get("spaces", []):
+        for tab in space.get("tabs", []):
+            yield from walk(tab.get("root", {}), space, tab)
+
 
 def agent_kind(t):
-    app = (t.get('status') or {}).get('app', '')
-    fg = t.get('foreground') or {}
-    first = Path((fg.get('argv') or t.get('argv') or [''])[0]).name
-    for name, hints in [('codex', ('codex',)), ('claude', ('claude',)), ('pi', ('pi',))]:
-        if app in hints or app == 'claude-code' and name == 'claude' or first in hints: return name
-    return 'unknown' if app else None
+    app = (t.get("status") or {}).get("app", "")
+    fg = t.get("foreground") or {}
+    first = Path((fg.get("argv") or t.get("argv") or [""])[0]).name
+    for name, hints in [
+        ("codex", ("codex",)),
+        ("claude", ("claude",)),
+        ("pi", ("pi",)),
+    ]:
+        if (
+            app in hints
+            or app == "claude-code"
+            and name == "claude"
+            or first in hints
+        ):
+            return name
+    return "unknown" if app else None
+
 
 def validate_ref(agent, ref):
-    if agent in ('codex', 'claude'):
-        if not UUID.fullmatch(ref): raise SessionError('Expected an exact session UUID')
-    elif agent == 'pi':
+    if agent in ("codex", "claude"):
+        if not UUID.fullmatch(ref):
+            raise SessionError("Expected an exact session UUID")
+    elif agent == "pi":
         p = Path(ref).expanduser()
-        if not p.is_absolute() or not p.is_file() or p.suffix != '.jsonl':
-            raise SessionError('Pi needs an existing absolute .jsonl session path')
+        if not p.is_absolute() or not p.is_file() or p.suffix != ".jsonl":
+            raise SessionError(
+                "Pi needs an existing absolute .jsonl session path"
+            )
         with p.open() as f:
             header = json.loads(f.readline())
-        if header.get('type') != 'session': raise SessionError('Not a Pi session file')
+        if header.get("type") != "session":
+            raise SessionError("Not a Pi session file")
         return str(p)
-    else: raise SessionError('Unsupported agent: ' + str(agent))
+    else:
+        raise SessionError("Unsupported agent: " + str(agent))
     return ref
+
 
 def resolve_ref(t, bindings):
     agent = agent_kind(t)
-    if not agent: return None, None, None
-    fg = t.get('foreground') or {}; pid = fg.get('pid'); birth = process_birth(pid)
+    if not agent:
+        return None, None, None
+    fg = t.get("foreground") or {}
+    pid = fg.get("pid")
+    birth = process_birth(pid)
     # Process-scoped hooks and manual bindings win over original launch args:
     # a user may have switched conversations inside an already-running agent.
-    bound = bindings.get(t['address'])
-    registry = read_json(STATE / 'agents' / (str(pid)+'.json'), {})
+    bound = bindings.get(t["address"])
+    registry = read_json(STATE / "agents" / (str(pid) + ".json"), {})
     for entry in [registry, bound]:
-        if entry and entry.get('agent') == agent and entry.get('pid') == pid and birth and entry.get('birth') == birth:
-            try: return agent, validate_ref(agent, entry['ref']), entry.get('source', 'registered')
-            except (SessionError, ValueError, KeyError): pass
-    if agent == 'claude':
-        entry = read_json(HOME / '.claude/sessions' / (str(pid)+'.json'), {})
-        if entry.get('pid') == pid and entry.get('procStart') == birth and entry.get('cwd') == fg.get('cwd') and entry.get('sessionId'):
-            return agent, validate_ref(agent, entry['sessionId']), 'Claude process registry'
+        if (
+            entry
+            and entry.get("agent") == agent
+            and entry.get("pid") == pid
+            and birth
+            and entry.get("birth") == birth
+        ):
+            try:
+                return (
+                    agent,
+                    validate_ref(agent, entry["ref"]),
+                    entry.get("source", "registered"),
+                )
+            except (SessionError, ValueError, KeyError):
+                pass
+    if agent == "claude":
+        entry = read_json(HOME / ".claude/sessions" / (str(pid) + ".json"), {})
+        if (
+            entry.get("pid") == pid
+            and entry.get("procStart") == birth
+            and entry.get("cwd") == fg.get("cwd")
+            and entry.get("sessionId")
+        ):
+            return (
+                agent,
+                validate_ref(agent, entry["sessionId"]),
+                "Claude process registry",
+            )
     # Open writer files establish current ownership without guessing by date/cwd.
-    if pid and shutil.which('lsof'):
-        result = subprocess.run(['lsof', '-nP', '-p', str(pid), '-Fn'], capture_output=True, text=True, timeout=10)
+    if pid and shutil.which("lsof"):
+        result = subprocess.run(
+            ["lsof", "-nP", "-p", str(pid), "-Fn"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
         refs = set()
         for line in result.stdout.splitlines():
-            if not line.startswith('n'): continue
+            if not line.startswith("n"):
+                continue
             path = Path(line[1:])
-            if agent == 'codex' and path.parent.name == 'thread-writer-locks' and UUID.fullmatch(path.stem): refs.add(path.stem)
-            if agent == 'pi' and path.suffix == '.jsonl' and 'sessions' in path.parts: refs.add(str(path))
-        if len(refs) == 1: return agent, validate_ref(agent, refs.pop()), 'open session file'
+            if (
+                agent == "codex"
+                and path.parent.name == "thread-writer-locks"
+                and UUID.fullmatch(path.stem)
+            ):
+                refs.add(path.stem)
+            if (
+                agent == "pi"
+                and path.suffix == ".jsonl"
+                and "sessions" in path.parts
+            ):
+                refs.add(str(path))
+        if len(refs) == 1:
+            return agent, validate_ref(agent, refs.pop()), "open session file"
     # Do not trust a launch-time --resume: in-app switching can make it stale.
     return agent, None, None
 
+
 def get_terminal(address):
-    return rpc('terminal.get', {'terminal': address})
+    return rpc("terminal.get", {"terminal": address})
+
+
+def list_terminals():
+    # One authoritative inventory: a failed read must never look like a missing pane.
+    return {
+        t["address"]: t
+        for t in rpc("terminal.list", {"all": True})["terminals"]
+    }
+
 
 def agent_launch(argv, cwd):
     """Resolve in the login shell when a GUI launch lacks mise's PATH."""
-    path = os.environ.get('PATH', '')
+    path = os.environ.get("PATH", "")
     executable = shutil.which(argv[0], path=path)
     if not executable:
-        shell = os.environ.get('SHELL') or ('/bin/zsh' if sys.platform == 'darwin' else '/bin/bash')
-        result = subprocess.run([shell, '-lic', 'printf "\\n__HERDR_SESSION_PATH__%s\\n" "$PATH"'],
-            cwd=cwd, capture_output=True, text=True, timeout=20)
-        paths = [line.removeprefix('__HERDR_SESSION_PATH__') for line in result.stdout.splitlines()
-                 if line.startswith('__HERDR_SESSION_PATH__')]
+        shell = os.environ.get("SHELL") or (
+            "/bin/zsh" if sys.platform == "darwin" else "/bin/bash"
+        )
+        result = subprocess.run(
+            [shell, "-lic", 'printf "\\n__HERDR_SESSION_PATH__%s\\n" "$PATH"'],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        paths = [
+            line.removeprefix("__HERDR_SESSION_PATH__")
+            for line in result.stdout.splitlines()
+            if line.startswith("__HERDR_SESSION_PATH__")
+        ]
         if result.returncode == 0 and paths:
             path = paths[-1]
             executable = shutil.which(argv[0], path=path)
     if not executable:
-        raise SessionError('Agent executable not found in PATH or login shell: ' + argv[0])
+        raise SessionError(
+            "Agent executable not found in PATH or login shell: " + argv[0]
+        )
     # Pass PATH to Core too: Pi's /usr/bin/env node shebang needs mise's Node.
-    return ['/usr/bin/env', 'PATH=' + path, executable, *argv[1:]]
+    return ["/usr/bin/env", "PATH=" + path, executable, *argv[1:]]
+
 
 def snapshot():
-    state = rpc('doc.get', {'name': 'herdr-app'}); doc = state.get('value') or {'spaces': []}
-    bindings = read_json(STATE/'bindings.json', {})
-    records = {}; warnings = []; skipped = []
+    state = rpc("doc.get", {"name": "herdr-app"})
+    doc = state.get("value") or {"spaces": []}
+    bindings = read_json(STATE / "bindings.json", {})
+    records = {}
+    warnings = []
+    skipped = []
+    terminals = list_terminals()
     for space, tab, node, address in leaves(doc):
-        if address in records: continue
-        if '/' in address or space.get('machine'):
-            skipped.append({'terminal':address,'action':'skip','reason':'Remote terminal'});continue
-        try: t = get_terminal(address)
-        except SessionError as error:
-            skipped.append({'terminal':address,'action':'skip','reason':str(error)});continue
-        fg = t.get('foreground') or {}
+        if address in records:
+            continue
+        if "/" in address or space.get("machine"):
+            skipped.append(
+                {
+                    "terminal": address,
+                    "action": "skip",
+                    "reason": "Remote terminal",
+                }
+            )
+            continue
+        t = terminals.get(address)
+        if not t or t.get("state") != "live":
+            skipped.append(
+                {
+                    "terminal": address,
+                    "action": "skip",
+                    "reason": "Terminal is no longer running",
+                }
+            )
+            continue
+        fg = t.get("foreground") or {}
         try:
             agent, ref, source = resolve_ref(t, bindings)
-        except SessionError as error:
+        except (
+            SessionError,
+            ValueError,
+            OSError,
+            subprocess.TimeoutExpired,
+        ) as error:
             agent, ref, source = agent_kind(t), None, None
-            warnings.append(address + ': ' + str(error))
-        cwd = fg.get('cwd') or t.get('cwd') or space.get('folder')
-        fg_program = Path((fg.get('argv') or [''])[0]).name
+            warnings.append(address + ": " + str(error))
+        cwd = fg.get("cwd") or t.get("cwd") or space.get("folder")
+        fg_program = Path((fg.get("argv") or [""])[0]).name
         if not agent and fg_program and fg_program not in SHELLS:
-            warnings.append(address + ': ' + fg_program + ' will return as a shell, not restart automatically')
-        records[address] = {'address': address, 'pane': node['id'], 'space': space['id'], 'tab': tab['id'],
-            'cwd': cwd, 'agent': agent, 'ref': ref, 'source': source,
-            'created_ms': t.get('created_ms'), 'pid': t.get('pid'), 'foreground_pid': fg.get('pid'),
-            'foreground_birth': process_birth(fg.get('pid'))}
+            warnings.append(
+                address
+                + ": "
+                + fg_program
+                + " will return as a shell, not restart automatically"
+            )
+        records[address] = {
+            "address": address,
+            "pane": node["id"],
+            "space": space["id"],
+            "tab": tab["id"],
+            "cwd": cwd,
+            "agent": agent,
+            "ref": ref,
+            "source": source,
+            "created_ms": t.get("created_ms"),
+            "pid": t.get("pid"),
+            "foreground_pid": fg.get("pid"),
+            "foreground_birth": process_birth(fg.get("pid")),
+        }
     # Refuse to mix two layout versions if the user rearranged tabs during save.
-    if rpc('doc.get', {'name': 'herdr-app'}).get('version') != state.get('version'):
-        raise SessionError('Layout changed while saving. Please save again.')
-    return {'schema': 1, 'id': str(uuid.uuid4()), 'saved_at': dt.datetime.now(dt.timezone.utc).isoformat(),
-        'boot_id': boot_id(), 'document': restorable_document(doc, {'spaces':[]}, skipped, {}),
-        'terminals': records, 'warnings': warnings, 'skipped': [dict(a, **terminal_label(
-            {'document':doc,'terminals':records}, a['terminal'])) for a in skipped]}
+    if rpc("doc.get", {"name": "herdr-app"}).get("version") != state.get(
+        "version"
+    ):
+        raise SessionError("Layout changed while saving. Please save again.")
+    return {
+        "schema": 1,
+        "id": str(uuid.uuid4()),
+        "saved_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "boot_id": boot_id(),
+        "document": restorable_document(doc, {"spaces": []}, skipped, {}),
+        "terminals": records,
+        "warnings": warnings,
+        "skipped": [
+            dict(
+                a,
+                **terminal_label(
+                    {"document": doc, "terminals": records}, a["terminal"]
+                ),
+            )
+            for a in skipped
+        ],
+    }
+
 
 def terminal_label(snapshot, address):
-    record=snapshot.get('terminals',{}).get(address,{})
-    for space,tab,node,terminal in leaves(snapshot['document']):
-        if terminal!=address:continue
-        cwd=record.get('cwd') or space.get('folder') or ''
-        folder=Path(cwd).name if cwd else space.get('name') or 'Unknown folder'
-        tab_name=tab.get('name') or 'Tab '+str(space['tabs'].index(tab)+1)
-        peers=[a for w,t,n,a in leaves(snapshot['document']) if w['id']==space['id'] and t['id']==tab['id']]
-        pane=' · pane '+str(peers.index(address)+1) if len(peers)>1 else ''
-        return {'label':f"{record.get('agent') or 'Terminal'} · {folder} [{tab_name}]{pane}",
-                'location':cwd, 'space':space['id'], 'tab':tab['id'], 'pane':node['id']}
-    return {'label':address, 'location':record.get('cwd') or ''}
+    record = snapshot.get("terminals", {}).get(address, {})
+    for space, tab, node, terminal in leaves(snapshot["document"]):
+        if terminal != address:
+            continue
+        cwd = record.get("cwd") or space.get("folder") or ""
+        folder = (
+            Path(cwd).name if cwd else space.get("name") or "Unknown folder"
+        )
+        tab_name = tab.get("name") or "Tab " + str(space["tabs"].index(tab) + 1)
+        peers = [
+            a
+            for w, t, n, a in leaves(snapshot["document"])
+            if w["id"] == space["id"] and t["id"] == tab["id"]
+        ]
+        pane = (
+            " · pane " + str(peers.index(address) + 1) if len(peers) > 1 else ""
+        )
+        return {
+            "label": f"{record.get('agent') or 'Terminal'} · {folder} [{tab_name}]{pane}",
+            "location": cwd,
+            "space": space["id"],
+            "space_name": space.get("name") or folder,
+            "tab": tab["id"],
+            "tab_name": tab_name,
+            "pane": node["id"],
+        }
+    return {"label": address, "location": record.get("cwd") or ""}
+
 
 def summary(s):
-    records = list(s['terminals'].values()); missing = [r for r in records if r['agent'] and not r['ref']]
-    return {'id': s['id'], 'saved_at': s['saved_at'], 'spaces': len(s['document'].get('spaces', [])),
-        'tabs': sum(len(w.get('tabs', [])) for w in s['document'].get('spaces', [])),
-        'panes': len(records), 'ready_agents': sum(bool(r['agent'] and r['ref']) for r in records),
-        'unresolved': [{'terminal': r['address'], 'agent': r['agent'], **terminal_label(s,r['address']),
-            'reason': 'Session reference unavailable'} for r in missing],
-        'skipped': s.get('skipped',[]), 'warnings': s['warnings']}
+    records = list(s["terminals"].values())
+    missing = [r for r in records if r["agent"] and not r["ref"]]
+    warnings = []
+    for warning in s.get("warnings", []):
+        address, separator, detail = warning.partition(": ")
+        warnings.append(
+            terminal_label(s, address)["label"] + ": " + detail
+            if separator and address in s["terminals"]
+            else warning
+        )
+    return {
+        "id": s["id"],
+        "saved_at": s["saved_at"],
+        "spaces": len(s["document"].get("spaces", [])),
+        "tabs": sum(
+            len(w.get("tabs", [])) for w in s["document"].get("spaces", [])
+        ),
+        "panes": len(records),
+        "ready_agents": sum(bool(r["agent"] and r["ref"]) for r in records),
+        "unresolved": [
+            {
+                "terminal": r["address"],
+                "agent": r["agent"],
+                **terminal_label(s, r["address"]),
+                "reason": "Session reference unavailable",
+            }
+            for r in missing
+        ],
+        "skipped": s.get("skipped", []),
+        "warnings": warnings,
+    }
 
-def plan_restore(s, current_doc, live, current_boot):
-    if s.get('schema') != 1: raise SessionError('Unsupported snapshot schema')
-    actions=[]
-    for address, r in s['terminals'].items():
-        t=live.get(address)
+
+def plan_restore(s, current_doc, live, current_boot, automatic=False):
+    if s.get("schema") != 1:
+        raise SessionError("Unsupported snapshot schema")
+    actions = []
+    references = [
+        (r["agent"], r["ref"])
+        for r in s["terminals"].values()
+        if r["agent"] and r["ref"]
+    ]
+    for address, r in s["terminals"].items():
+        t = live.get(address)
+        same_terminal = t and t.get("created_ms") == r.get("created_ms")
+        if automatic and (not same_terminal or t.get("state") != "live"):
+            actions.append(
+                {
+                    "terminal": address,
+                    "action": "skip",
+                    "reason": "Not an existing recovery pane; use manual restore",
+                }
+            )
+            continue
+        if t and not same_terminal:
+            actions.append(
+                {
+                    "terminal": address,
+                    "action": "skip",
+                    "reason": "Terminal address belongs to a different instance",
+                }
+            )
+            continue
+        if t and t.get("state") == "live" and not t.get("pid"):
+            actions.append(
+                {
+                    "terminal": address,
+                    "action": "wait",
+                    "reason": "Core is recovering this terminal",
+                }
+            )
+            continue
         # Any original instance still alive is left entirely alone.
-        if t and t.get('state')=='live' and current_boot==s['boot_id'] and t.get('created_ms')==r['created_ms'] and t.get('pid')==r['pid']:
-            actions.append({'terminal':address,'action':'keep-live'});continue
-        if t and t.get('state')=='live':
-            fg=t.get('foreground') or {};argv=fg.get('argv') or t.get('argv') or []
-            if agent_kind(t) or not argv or Path(argv[0]).name not in SHELLS:
-                actions.append({'terminal':address,'action':'skip','reason':'Another program is running'});continue
-        if r['agent'] and not r['ref']:
-            actions.append({'terminal':address,'action':'skip','reason':r['agent']+' session reference unavailable'});continue
-        if not r['cwd'] or not Path(r['cwd']).is_dir():
-            actions.append({'terminal':address,'action':'skip','reason':'Saved folder is unavailable'});continue
-        if r['agent']:
-            try: validate_ref(r['agent'],r['ref'])
-            except SessionError as error:
-                actions.append({'terminal':address,'action':'skip','reason':str(error)});continue
-        actions.append({'terminal':address,'action':'resume' if r['agent'] else 'shell','agent':r['agent']})
+        if (
+            t
+            and t.get("state") == "live"
+            and current_boot == r.get("boot_id", s["boot_id"])
+            and t.get("created_ms") == r["created_ms"]
+            and t.get("pid") == r["pid"]
+        ):
+            actions.append({"terminal": address, "action": "keep-live"})
+            continue
+        if t and t.get("state") == "live":
+            fg = t.get("foreground") or {}
+            argv = fg.get("argv") or []
+            if not argv:
+                actions.append(
+                    {
+                        "terminal": address,
+                        "action": "wait",
+                        "reason": "Waiting for the foreground program",
+                    }
+                )
+                continue
+            if agent_kind(t) or Path(argv[0]).name not in SHELLS:
+                actions.append(
+                    {
+                        "terminal": address,
+                        "action": "keep-live",
+                        "reason": "Already running; left unchanged",
+                    }
+                )
+                continue
+            if not r["agent"]:
+                actions.append({"terminal": address, "action": "keep-live"})
+                continue
+        if not r["cwd"] or not Path(r["cwd"]).is_dir():
+            actions.append(
+                {
+                    "terminal": address,
+                    "action": "skip",
+                    "reason": "Saved folder is unavailable",
+                }
+            )
+            continue
+        if r["agent"] and not r["ref"]:
+            actions.append(
+                {
+                    "terminal": address,
+                    "action": "keep-live"
+                    if t and t.get("state") == "live"
+                    else "shell",
+                    "warning": r["agent"]
+                    + " session reference unavailable; keeping a shell",
+                }
+            )
+            continue
+        if r["agent"]:
+            if references.count((r["agent"], r["ref"])) > 1:
+                actions.append(
+                    {
+                        "terminal": address,
+                        "action": "skip",
+                        "reason": "Session reference is shared by multiple saved panes",
+                    }
+                )
+                continue
+            try:
+                validate_ref(r["agent"], r["ref"])
+            except (SessionError, ValueError, OSError) as error:
+                actions.append(
+                    {
+                        "terminal": address,
+                        "action": "skip",
+                        "reason": str(error),
+                    }
+                )
+                continue
+        actions.append(
+            {
+                "terminal": address,
+                "action": "resume" if r["agent"] else "shell",
+                "agent": r["agent"],
+            }
+        )
     # Do not erase workspaces/tabs opened since the saved session.
-    old_spaces={w['id'] for w in s['document'].get('spaces',[])}
-    for w in current_doc.get('spaces',[]):
-        if w['id'] not in old_spaces:continue
-        old=next(x for x in s['document']['spaces'] if x['id']==w['id'])
-        old_tabs={t['id'] for t in old['tabs']}
-        for tab in w.get('tabs',[]):
-            if tab['id'] not in old_tabs:continue
-            saved=next(t for t in old['tabs'] if t['id']==tab['id'])
-            if tab.get('root')!=saved.get('root'):
+    old_spaces = {w["id"] for w in s["document"].get("spaces", [])}
+    for w in current_doc.get("spaces", []):
+        if w["id"] not in old_spaces:
+            continue
+        old = next(x for x in s["document"]["spaces"] if x["id"] == w["id"])
+        old_tabs = {t["id"] for t in old["tabs"]}
+        for tab in w.get("tabs", []):
+            if tab["id"] not in old_tabs:
+                continue
+            saved = next(t for t in old["tabs"] if t["id"] == tab["id"])
+            if tab.get("root") != saved.get("root") and tab.get(
+                "root"
+            ) != s.get("restored_roots", {}).get(tab["id"]):
                 for action in actions:
-                    if s['terminals'][action['terminal']]['tab']==tab['id']:
-                        action.update(action='skip',reason='Tab layout has changed')
-    return [dict(a, **terminal_label(s,a['terminal'])) for a in actions]
+                    if s["terminals"][action["terminal"]]["tab"] == tab[
+                        "id"
+                    ] and action["action"] in ("resume", "shell"):
+                        action.update(
+                            action="skip", reason="Tab layout has changed"
+                        )
+    return [dict(a, **terminal_label(s, a["terminal"])) for a in actions]
 
-def restorable_document(saved, current, actions, live):
+
+def restorable_document(saved, current, actions, live, restored_roots=None):
     """Keep current skipped tabs; omit unavailable leaves instead of dangling IDs."""
-    out=copy.deepcopy(saved)
-    skipped={a['terminal'] for a in actions if a['action']=='skip'}
+    out = copy.deepcopy(saved)
+    skipped = {
+        a["terminal"] for a in actions if a["action"] in ("skip", "wait")
+    }
+
     def prune(node):
-        address=(node.get('content') or {}).get('terminal')
-        if address in skipped and live.get(address,{}).get('state')!='live':return None
-        if 'children' in node:
-            node['children']=[n for c in node['children'] if (n:=prune(c)) is not None]
-            if not node['children']:return None
+        address = (node.get("content") or {}).get("terminal")
+        if address in skipped and live.get(address, {}).get("state") != "live":
+            return None
+        if "children" in node:
+            node["children"] = [
+                n for c in node["children"] if (n := prune(c)) is not None
+            ]
+            if not node["children"]:
+                return None
         return node
-    for space in out['spaces']:
-        current_space=next((w for w in current.get('spaces',[]) if w['id']==space['id']),{})
-        tabs=[]
-        for tab in space.get('tabs',[]):
-            existing=next((t for t in current_space.get('tabs',[]) if t['id']==tab['id']),None)
-            if existing and existing.get('root')!=tab.get('root'):
-                tabs.append(copy.deepcopy(existing));continue
-            root=prune(tab['root'])
-            if root:tab['root']=root;tabs.append(tab)
-        space['tabs']=tabs
-    out['spaces']=[w for w in out['spaces'] if w['tabs']]
+
+    for space in out["spaces"]:
+        current_space = next(
+            (w for w in current.get("spaces", []) if w["id"] == space["id"]), {}
+        )
+        tabs = []
+        for tab in space.get("tabs", []):
+            existing = next(
+                (
+                    t
+                    for t in current_space.get("tabs", [])
+                    if t["id"] == tab["id"]
+                ),
+                None,
+            )
+            if (
+                existing
+                and existing.get("root") != tab.get("root")
+                and existing.get("root")
+                != (restored_roots or {}).get(tab["id"])
+            ):
+                tabs.append(copy.deepcopy(existing))
+                continue
+            root = prune(tab["root"])
+            if root:
+                tab["root"] = root
+                tabs.append(tab)
+        space["tabs"] = tabs
+    out["spaces"] = [w for w in out["spaces"] if w["tabs"]]
     return out
+
 
 def merge_document(saved, current, mapping):
-    out=copy.deepcopy(saved)
-    for _,_,node,address in leaves(out):
-        node['content']['terminal']=mapping.get(address,address)
-    by_id={w['id']:w for w in out['spaces']}
-    for w in current.get('spaces',[]):
-        if w['id'] not in by_id:out['spaces'].append(copy.deepcopy(w));continue
-        existing=by_id[w['id']];ids={t['id'] for t in existing['tabs']}
-        existing['tabs'].extend(copy.deepcopy(t) for t in w.get('tabs',[]) if t['id'] not in ids)
+    out = copy.deepcopy(saved)
+    for _, _, node, address in leaves(out):
+        node["content"]["terminal"] = mapping.get(address, address)
+    by_id = {w["id"]: w for w in out["spaces"]}
+    for w in current.get("spaces", []):
+        if w["id"] not in by_id:
+            out["spaces"].append(copy.deepcopy(w))
+            continue
+        existing = by_id[w["id"]]
+        ids = {t["id"] for t in existing["tabs"]}
+        existing["tabs"].extend(
+            copy.deepcopy(t) for t in w.get("tabs", []) if t["id"] not in ids
+        )
     return out
 
+
+def remember_running(s, actions, live):
+    """Acknowledge Core recovery so quitting that agent later does not restart it."""
+    continuation = copy.deepcopy(s)
+    current_boot = boot_id()
+    for action in actions:
+        if action["action"] != "keep-live":
+            continue
+        address = action["terminal"]
+        terminal = live.get(address, {})
+        record = continuation["terminals"][address]
+        if terminal.get("created_ms") != record.get(
+            "created_ms"
+        ) or not terminal.get("pid"):
+            continue
+        if (
+            terminal["pid"] != record["pid"]
+            or record.get("boot_id", s["boot_id"]) != current_boot
+        ):
+            record.update(pid=terminal["pid"], boot_id=current_boot)
+    return continuation
+
+
+def remember_snapshot(s):
+    active = read_json(STATE / "restored.json", {}).get("snapshots", {})
+    active[s["id"]] = s
+    atomic_json(STATE / "restored.json", {"snapshots": active})
+
+
 def restore(s, apply=False, automatic=False):
-    checkpoint=read_json(STATE/'restored.json',{})
-    if not automatic and checkpoint.get('snapshot')==s['id'] and checkpoint.get('boot_id')==boot_id():
-        return {'message':'Already restored', 'actions':checkpoint.get('actions',[])}
-    state=rpc('doc.get',{'name':'herdr-app'});current=state.get('value') or {'spaces':[]}
-    live={}
-    for a in s['terminals']:
-        try:live[a]=get_terminal(a)
-        except SessionError:pass
+    state = rpc("doc.get", {"name": "herdr-app"})
+    current = state.get("value") or {"spaces": []}
+    live = list_terminals()
+    actions = plan_restore(s, current, live, boot_id(), automatic)
     if automatic:
-        # Only recover terminals still belonging to this snapshot. Never resurrect
-        # deliberately closed tabs or replace a different terminal reusing an ID.
-        for address, record in s['terminals'].items():
-            t = live.get(address)
-            if not t or t.get('state') != 'live' or t.get('created_ms') != record['created_ms']:
-                return {'message': 'Waiting for saved terminals to recover', 'actions': []}
-        if all(boot_id() == s['boot_id'] and live[a].get('pid') == r['pid']
-               for a, r in s['terminals'].items()):
-            return {'message': 'Saved terminals are still running', 'actions': []}
-    actions=plan_restore(s,current,live,boot_id())
-    if not apply:return {'message':'Preview only; no terminals changed','actions':actions}
-    pending=[a for a in actions if a['action'] in ('resume','shell')]
+        shown = {a for _, _, _, a in leaves(current)}
+        for action in actions:
+            if action["terminal"] not in shown:
+                action.update(
+                    action="skip",
+                    reason="Pane is no longer in the layout; use manual restore",
+                )
+    pending = [a for a in actions if a["action"] in ("resume", "shell")]
     launches = {}
-    # Resolve every executable before starting any agent.
+    # Preview and apply use the same executable checks; never guess a conversation.
     for action in pending:
-        r = s['terminals'][action['terminal']]; agent = r['agent']
-        argv = ([agent, 'resume', r['ref']] if agent == 'codex' else
-                ['claude', '--resume', r['ref']] if agent == 'claude' else
-                ['pi', '--session', r['ref']] if agent == 'pi' else [])
-        try: launches[r['address']] = agent_launch(argv, r['cwd']) if agent else []
-        except SessionError as error: action.update(action='skip',reason=str(error))
-    pending=[a for a in pending if a['action']!='skip']
-    if not pending:return {'message':'Nothing to restore','actions':actions}
-    atomic_json(STATE/'before-restore.json',state)
-    mapping={};created=[];parked={};spawned={}
+        r = s["terminals"][action["terminal"]]
+        agent = r["agent"] if action["action"] == "resume" else None
+        argv = (
+            [agent, "resume", r["ref"]]
+            if agent == "codex"
+            else ["claude", "--resume", r["ref"]]
+            if agent == "claude"
+            else ["pi", "--session", r["ref"]]
+            if agent == "pi"
+            else []
+        )
+        try:
+            launches[r["address"]] = (
+                agent_launch(argv, r["cwd"]) if agent else []
+            )
+        except (SessionError, OSError, subprocess.TimeoutExpired) as error:
+            action.update(action="skip", reason=str(error))
+    pending = [a for a in pending if a["action"] != "skip"]
+    available = {
+        a: t
+        for a, t in live.items()
+        if a in s["terminals"]
+        and t.get("created_ms") == s["terminals"][a].get("created_ms")
+    }
+    base = (
+        current
+        if automatic
+        else restorable_document(
+            s["document"], current, actions, available, s.get("restored_roots")
+        )
+    )
+    planned_doc = merge_document(base, current, {})
+    layout_changed = planned_doc != current
+    if not apply:
+        return {
+            "message": "Preview only; no terminals changed",
+            "actions": actions,
+            "layout_changed": layout_changed,
+        }
+    if not pending and not layout_changed:
+        continuation = remember_running(s, actions, live)
+        if continuation != s:
+            remember_snapshot(continuation)
+        return {
+            "message": "Nothing to restore",
+            "actions": actions,
+            "layout_changed": False,
+        }
+    atomic_json(STATE / "before-restore.json", state)
+    mapping = {}
+    created = []
+    parked = {}
+    spawned = {}
     try:
         for action in pending:
-            r=s['terminals'][action['terminal']];agent=r['agent']
-            argv=launches[r['address']]
+            r = s["terminals"][action["terminal"]]
+            agent = r["agent"]
+            argv = launches[r["address"]]
+            # Check again before launch: Core may have resumed this agent during preview.
+            if (
+                r["address"] in live
+                and live[r["address"]].get("state") == "live"
+            ):
+                now = get_terminal(r["address"])
+                if (
+                    now.get("pid") != live[r["address"]].get("pid")
+                    or now.get("foreground")
+                    != live[r["address"]].get("foreground")
+                    or agent_kind(now)
+                ):
+                    action.update(
+                        action="skip",
+                        reason="Program changed while preparing restore",
+                    )
+                    continue
             # No space/tab labels until commit: prevents premature auto-adoption.
             try:
-                result=rpc('terminal.run',{'argv':argv,'cwd':r['cwd'],'keep':True,'no_parent':True,
-                    'no_notify':True,'labels':{'session.snapshot':s['id']}})
+                result = rpc(
+                    "terminal.run",
+                    {
+                        "argv": argv,
+                        "cwd": r["cwd"],
+                        "keep": True,
+                        "no_parent": True,
+                        "no_notify": True,
+                        "labels": {"session.snapshot": s["id"]},
+                    },
+                )
             except SessionError as error:
-                action.update(action='skip',reason=str(error));continue
-            terminal=result.get('terminal',result)
-            address=terminal.get('address') if isinstance(terminal,dict) else terminal
-            if not address:raise SessionError('Core did not return a new terminal address')
-            created.append(address);mapping[r['address']]=address;spawned[address]=terminal
+                action.update(action="skip", reason=str(error))
+                continue
+            terminal = result.get("terminal", result)
+            address = (
+                terminal.get("address")
+                if isinstance(terminal, dict)
+                else terminal
+            )
+            if not address:
+                raise SessionError("Core did not return a new terminal address")
+            created.append(address)
+            mapping[r["address"]] = address
+            spawned[address] = terminal
         # Remove adoption labels from verified recovery shells before replacing
         # their references. They remain alive and can be recovered on failure.
         for old in mapping:
-            if old in live and live[old].get('state')=='live':
-                now=get_terminal(old)
-                if now.get('pid') != live[old].get('pid') or now.get('foreground') != live[old].get('foreground') or agent_kind(now):
-                    raise SessionError(old+': changed while preparing restore')
-                parked[old]=now
-                rpc('terminal.label',{'terminal':old,'labels':{'herdr.space':'','herdr.tab':''}})
-                rpc('terminal.keep',{'terminal':old,'keep':False})
-        if not created:return {'message':'Nothing restored','actions':actions}
-        base=restorable_document(s['document'],current,actions,live)
-        doc=merge_document(base,current,mapping)
-        rpc('doc.set',{'name':'herdr-app','value':doc,'version':state['version']})
+            if old in live and live[old].get("state") == "live":
+                now = get_terminal(old)
+                if (
+                    now.get("pid") != live[old].get("pid")
+                    or now.get("foreground") != live[old].get("foreground")
+                    or agent_kind(now)
+                ):
+                    raise SessionError(
+                        old + ": changed while preparing restore"
+                    )
+                parked[old] = now
+                rpc(
+                    "terminal.label",
+                    {
+                        "terminal": old,
+                        "labels": {"herdr.space": "", "herdr.tab": ""},
+                    },
+                )
+                rpc("terminal.keep", {"terminal": old, "keep": False})
+        base = (
+            current
+            if automatic
+            else restorable_document(
+                s["document"],
+                current,
+                actions,
+                available,
+                s.get("restored_roots"),
+            )
+        )
+        doc = merge_document(base, current, mapping)
+        if doc != current:
+            rpc(
+                "doc.set",
+                {
+                    "name": "herdr-app",
+                    "value": doc,
+                    "version": state["version"],
+                },
+            )
     except Exception:
-        for address,t in parked.items():
+        for address, t in parked.items():
             try:
-                rpc('terminal.label',{'terminal':address,'labels':t.get('labels',{})})
-                rpc('terminal.keep',{'terminal':address,'keep':t.get('keep',True)})
-            except SessionError:pass
+                rpc(
+                    "terminal.label",
+                    {"terminal": address, "labels": t.get("labels", {})},
+                )
+                rpc(
+                    "terminal.keep",
+                    {"terminal": address, "keep": t.get("keep", True)},
+                )
+            except SessionError:
+                pass
         # Only processes started by this restore are eligible for rollback.
         for address in created:
-            try:rpc('terminal.kill',{'terminal':address})
-            except SessionError:pass
+            try:
+                rpc("terminal.kill", {"terminal": address})
+            except SessionError:
+                pass
         raise
-    atomic_json(STATE/'restored.json',{'snapshot':s['id'],'boot_id':boot_id(),'mapping':mapping,
-        'actions':[a for a in actions if a['action']=='skip']})
-    warnings=[]
-    for old,new in mapping.items():
-        r=s['terminals'][old]
-        try:rpc('terminal.label',{'terminal':new,'labels':{'herdr.space':r['space'],'herdr.tab':r['tab']}})
-        except SessionError as e:warnings.append(str(e))
+    warnings = []
+    for old, new in mapping.items():
+        r = s["terminals"][old]
+        try:
+            rpc(
+                "terminal.label",
+                {
+                    "terminal": new,
+                    "labels": {
+                        "herdr.space": r["space"],
+                        "herdr.tab": r["tab"],
+                    },
+                },
+            )
+        except SessionError as e:
+            warnings.append(str(e))
     # Retain the new addresses for the next reboot; archive snapshots remain untouched.
-    continuation=copy.deepcopy(s)
-    continuation['boot_id']=boot_id()
-    continuation['document']=merge_document(s['document'],{'spaces':[]},mapping)
-    continuation['terminals']={}
-    for old,r in s['terminals'].items():
-        new=mapping.get(old,old);record=copy.deepcopy(r);record['address']=new
+    continuation = remember_running(s, actions, live)
+    # A mixed partial restore must retain the old boot identity for untouched panes.
+    # Per-record boot IDs let later retries recognize newly launched processes.
+    continuation["document"] = merge_document(
+        s["document"], {"spaces": []}, mapping
+    )
+    tab_ids = {
+        tab["id"] for space in s["document"]["spaces"] for tab in space["tabs"]
+    }
+    continuation["restored_roots"] = {
+        tab["id"]: tab["root"]
+        for space in doc["spaces"]
+        for tab in space["tabs"]
+        if tab["id"] in tab_ids
+    }
+    records = continuation["terminals"]
+    continuation["terminals"] = {}
+    for old, r in records.items():
+        new = mapping.get(old, old)
+        record = copy.deepcopy(r)
+        record["address"] = new
         if new in spawned:
-            record['pid']=spawned[new].get('pid');record['created_ms']=spawned[new].get('created_ms')
-        continuation['terminals'][new]=record
-    atomic_json(STATE/'latest.json',continuation)
-    return {'message':f'Restored {len(created)} panes', 'actions':actions,'warnings':warnings}
+            record["pid"] = spawned[new].get("pid")
+            record["created_ms"] = spawned[new].get("created_ms")
+            record["boot_id"] = boot_id()
+        continuation["terminals"][new] = record
+    remember_snapshot(continuation)
+    atomic_json(STATE / "latest.json", continuation)
+    return {
+        "message": f"Restored {len(created)} panes"
+        if created
+        else "Restored layout"
+        if doc != current
+        else "Nothing restored",
+        "actions": actions,
+        "warnings": warnings,
+        "layout_changed": doc != current,
+    }
+
 
 def resize_document(document, pane, direction):
     """Move the nearest split boundary on this axis; preserve all other layout data."""
-    axis = 'row' if direction in ('left', 'right') else 'column'
+    axis = "row" if direction in ("left", "right") else "column"
+
     def ancestors(node):
-        if node.get('id') == pane: return []
-        for i, child in enumerate(node.get('children', [])):
+        if node.get("id") == pane:
+            return []
+        for i, child in enumerate(node.get("children", [])):
             path = ancestors(child)
-            if path is not None: return [(node, i)] + path
+            if path is not None:
+                return [(node, i)] + path
         return None
-    for space in document.get('spaces', []):
-        for tab in space.get('tabs', []):
-            path = ancestors(tab.get('root', {}))
-            if path is None: continue
+
+    for space in document.get("spaces", []):
+        for tab in space.get("tabs", []):
+            path = ancestors(tab.get("root", {}))
+            if path is None:
+                continue
             for node, index in reversed(path):
-                children = node.get('children', [])
-                if node.get('type') != axis or len(children) < 2: continue
+                children = node.get("children", [])
+                if node.get("type") != axis or len(children) < 2:
+                    continue
                 # Prefer the boundary after this pane, otherwise the one before it.
                 left = index if index < len(children) - 1 else index - 1
-                weights = [(c.get('size') or {}).get('weight', 1) for c in children]
-                if any('px' in (c.get('size') or {}) for c in children):
-                    raise SessionError('This split uses fixed sizes; resize it with the mouse')
-                if any(not isinstance(w, (int, float)) or w <= 0 for w in weights):
-                    raise SessionError('Invalid split weights')
+                weights = [
+                    (c.get("size") or {}).get("weight", 1) for c in children
+                ]
+                if any("px" in (c.get("size") or {}) for c in children):
+                    raise SessionError(
+                        "This split uses fixed sizes; resize it with the mouse"
+                    )
+                if any(
+                    not isinstance(w, (int, float)) or w <= 0 for w in weights
+                ):
+                    raise SessionError("Invalid split weights")
                 total = sum(weights)
                 pair = weights[left] + weights[left + 1]
-                minimum = min(total * .10, pair * .25)
-                delta = total * .05 * (1 if direction in ('right', 'down') else -1)
+                minimum = min(total * 0.10, pair * 0.25)
+                delta = (
+                    total * 0.05 * (1 if direction in ("right", "down") else -1)
+                )
                 first = max(minimum, min(pair - minimum, weights[left] + delta))
-                if abs(first - weights[left]) < 1e-9: return False
+                if abs(first - weights[left]) < 1e-9:
+                    return False
                 for i, weight in ((left, first), (left + 1, pair - first)):
-                    children[i]['size'] = {**(children[i].get('size') or {}), 'weight': weight}
+                    children[i]["size"] = {
+                        **(children[i].get("size") or {}),
+                        "weight": weight,
+                    }
                 return True
             return False
-    raise SessionError('The selected pane no longer exists')
+    raise SessionError("The selected pane no longer exists")
+
 
 def resize_pane(pane, direction):
-    if '/' in pane: raise SessionError('Keyboard resize currently supports local panes only')
-    state = rpc('doc.get', {'name': 'herdr-app'})
-    document = state.get('value') or {}
+    if "/" in pane:
+        raise SessionError(
+            "Keyboard resize currently supports local panes only"
+        )
+    state = rpc("doc.get", {"name": "herdr-app"})
+    document = state.get("value") or {}
     changed = resize_document(document, pane, direction)
     if changed:
         # Reject concurrent layout edits instead of overwriting them.
-        rpc('doc.set', {'name': 'herdr-app', 'value': document, 'version': state['version']})
-    return {'changed': changed}
+        rpc(
+            "doc.set",
+            {
+                "name": "herdr-app",
+                "value": document,
+                "version": state["version"],
+            },
+        )
+    return {"changed": changed}
+
 
 def tui_call(session, *args):
     # Explicit session only: never inherit a pane/socket from the invoking terminal.
-    env = {k:v for k,v in os.environ.items() if not k.startswith('HERDR_')}
-    result = subprocess.run(['herdr', '--session', session, *args], env=env,
-                            capture_output=True, text=True, timeout=45)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HERDR_")}
+    result = subprocess.run(
+        ["herdr", "--session", session, *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
     if result.returncode:
-        raise SessionError(result.stderr.strip() or result.stdout.strip() or 'Herdr TUI command failed')
+        raise SessionError(
+            result.stderr.strip()
+            or result.stdout.strip()
+            or "Herdr TUI command failed"
+        )
     data = json.loads(result.stdout)
-    if data.get('error'): raise SessionError(str(data['error']))
-    return data.get('result', data)
+    if data.get("error"):
+        raise SessionError(str(data["error"]))
+    return data.get("result", data)
+
 
 def tui_tree(node, records):
     """Validate and translate App's n-way split tree before creating anything."""
-    address = (node.get('content') or {}).get('terminal')
+    address = (node.get("content") or {}).get("terminal")
     if address:
-        if address not in records: raise SessionError('Snapshot lacks terminal '+address)
-        return {'terminal':address}
-    children = node.get('children', [])
-    if not children or node.get('type') not in ('row','column'):
-        raise SessionError('TUI restore supports terminal panes only; this snapshot contains a mod pane or unsupported layout')
-    converted = [tui_tree(c,records) for c in children]
-    if len(converted)==1: return converted[0]
-    weights = [(c.get('size') or {}).get('weight',1) for c in children]
-    if any('px' in (c.get('size') or {}) for c in children) or any(not isinstance(w,(int,float)) or w<=0 for w in weights):
-        raise SessionError('TUI restore requires positive weighted splits')
+        if address not in records:
+            raise SessionError("Snapshot lacks terminal " + address)
+        return {"terminal": address}
+    children = node.get("children", [])
+    if not children or node.get("type") not in ("row", "column"):
+        raise SessionError(
+            "TUI restore supports terminal panes only; this snapshot contains a mod pane or unsupported layout"
+        )
+    converted = [tui_tree(c, records) for c in children]
+    if len(converted) == 1:
+        return converted[0]
+    weights = [(c.get("size") or {}).get("weight", 1) for c in children]
+    if any("px" in (c.get("size") or {}) for c in children) or any(
+        not isinstance(w, (int, float)) or w <= 0 for w in weights
+    ):
+        raise SessionError("TUI restore requires positive weighted splits")
+
     def split(items, sizes):
-        if len(items)==1:return items[0]
-        ratio=sizes[0]/sum(sizes)
-        if not .1 <= ratio <= .9: raise SessionError('A saved split is too narrow for TUI restore')
-        return {'direction':'right' if node['type']=='row' else 'down', 'ratio':ratio,
-                'first':items[0], 'second':split(items[1:],sizes[1:])}
-    return split(converted,weights)
+        if len(items) == 1:
+            return items[0]
+        ratio = sizes[0] / sum(sizes)
+        if not 0.1 <= ratio <= 0.9:
+            raise SessionError("A saved split is too narrow for TUI restore")
+        return {
+            "direction": "right" if node["type"] == "row" else "down",
+            "ratio": ratio,
+            "first": items[0],
+            "second": split(items[1:], sizes[1:]),
+        }
+
+    return split(converted, weights)
+
 
 def tui_first(tree):
-    return tree['terminal'] if 'terminal' in tree else tui_first(tree['first'])
+    return tree["terminal"] if "terminal" in tree else tui_first(tree["first"])
 
-def restore_tui(s, session, apply=False):
-    if not session or not re.fullmatch(r'[A-Za-z0-9_-]+',session):
-        raise SessionError('Use --tui-session NAME with letters, numbers, underscores or hyphens')
-    if s.get('schema')!=1: raise SessionError('Unsupported snapshot schema')
-    records=s['terminals']; work=[]; used=[]; blockers=[]
-    for space in s['document'].get('spaces',[]):
-        if space.get('machine'): raise SessionError('Remote spaces cannot be restored to a local TUI')
-        tabs=[]
-        for tab in space.get('tabs',[]):
-            tree=tui_tree(tab['root'],records)
-            tabs.append({'name':tab.get('name') or '', 'tree':tree})
-        if tabs:work.append({'name':space.get('name') or '', 'tabs':tabs})
-    for _,_,_,address in leaves(s['document']): used.append(address)
-    if len(set(used))!=len(used): raise SessionError('A terminal appears in more than one pane')
+
+def import_tui(s, session, apply=False):
+    if not session or not re.fullmatch(r"[A-Za-z0-9_-]+", session):
+        raise SessionError(
+            "Use --session NAME with letters, numbers, underscores or hyphens"
+        )
+    if s.get("schema") != 1:
+        raise SessionError("Unsupported snapshot schema")
+    records = s["terminals"]
+    work = []
+    used = []
+    blockers = []
+    for space in s["document"].get("spaces", []):
+        if space.get("machine"):
+            raise SessionError(
+                "Remote spaces cannot be restored to a local TUI"
+            )
+        tabs = []
+        for tab in space.get("tabs", []):
+            tree = tui_tree(tab["root"], records)
+            tabs.append({"name": tab.get("name") or "", "tree": tree})
+        if tabs:
+            work.append({"name": space.get("name") or "", "tabs": tabs})
+    for _, _, _, address in leaves(s["document"]):
+        used.append(address)
+    if len(set(used)) != len(used):
+        raise SessionError("A terminal appears in more than one pane")
     for address in used:
-        r=records[address]
-        if not r.get('cwd') or not Path(r['cwd']).is_dir(): raise SessionError(address+': saved directory is unavailable')
-        if r.get('agent'):
-            try: validate_ref(r['agent'],r.get('ref') or '')
+        r = records[address]
+        if not r.get("cwd") or not Path(r["cwd"]).is_dir():
+            raise SessionError(address + ": saved directory is unavailable")
+        if r.get("agent"):
+            try:
+                validate_ref(r["agent"], r.get("ref") or "")
             except SessionError as error:
-                blockers.append(address+': '+r['agent']+' session reference is missing or invalid: '+str(error))
-            if s['boot_id']==boot_id() and not r.get('foreground_birth'):
-                blockers.append(address+': saved process identity is missing; save again before migrating')
-            if s['boot_id']==boot_id() and r.get('foreground_birth') and process_birth(r.get('foreground_pid'))==r['foreground_birth']:
-                blockers.append(address+': saved agent is still running; exit it before restoring into TUI')
-    plan={'target':'tui','session':session,'snapshot':s['id'],'spaces':len(work),
-          'tabs':sum(len(w['tabs']) for w in work),'panes':len(used),'blockers':blockers,
-          'warnings':s.get('warnings',[]),'attach':['herdr','--session',session]}
-    if not apply:return {**plan,'message':'Preview only; no TUI changes'}
-    if blockers:raise SessionError('; '.join(blockers))
-    if not work:raise SessionError('The saved session is empty')
+                blockers.append(
+                    address
+                    + ": "
+                    + r["agent"]
+                    + " session reference is missing or invalid: "
+                    + str(error)
+                )
+            if s["boot_id"] == boot_id() and not r.get("foreground_birth"):
+                blockers.append(
+                    address
+                    + ": saved process identity is missing; save again before migrating"
+                )
+            if (
+                s["boot_id"] == boot_id()
+                and r.get("foreground_birth")
+                and process_birth(r.get("foreground_pid"))
+                == r["foreground_birth"]
+            ):
+                blockers.append(
+                    address
+                    + ": saved agent is still running; exit it before restoring into TUI"
+                )
+    plan = {
+        "target": "tui",
+        "session": session,
+        "snapshot": s["id"],
+        "spaces": len(work),
+        "tabs": sum(len(w["tabs"]) for w in work),
+        "panes": len(used),
+        "blockers": blockers,
+        "warnings": s.get("warnings", []),
+        "attach": ["herdr", "--session", session],
+    }
+    if not apply:
+        return {**plan, "message": "Preview only; no TUI changes"}
+    if blockers:
+        raise SessionError("; ".join(blockers))
+    if not work:
+        raise SessionError("The saved session is empty")
     # A journal is written before the first mutation. Partial restores are never replayed.
-    journal_path=STATE/('tui-'+session+'.json')
-    journal=read_json(journal_path)
+    journal_path = STATE / ("tui-" + session + ".json")
+    journal = read_json(journal_path)
     if journal:
-        return {**plan,'message':'This TUI target already has a restore record; attach to it or choose another --tui-session',
-                'restore_state':journal.get('state'),'workspaces':journal.get('workspaces',[])}
+        return {
+            **plan,
+            "message": "This TUI target already has an import record; attach to it or choose another --session",
+            "restore_state": journal.get("state"),
+            "workspaces": journal.get("workspaces", []),
+        }
     # A named server must already be running; this never starts/stops a server.
-    existing=tui_call(session,'agent','list')
-    if existing.get('agents'):raise SessionError('The target TUI session already has agents; choose a separate named session')
-    launches={}
+    existing = tui_call(session, "agent", "list")
+    if existing.get("agents"):
+        raise SessionError(
+            "The target TUI session already has agents; choose a separate named session"
+        )
+    launches = {}
     for address in used:
-        r=records[address]; agent=r.get('agent')
-        args=([agent,'resume',r['ref']] if agent=='codex' else ['claude','--resume',r['ref']] if agent=='claude' else ['pi','--session',r['ref']] if agent=='pi' else [])
-        if args:launches[address]=agent_launch(args,r['cwd'])
-    journal={'snapshot':s['id'],'session':session,'state':'building','workspaces':[], 'panes':{},'started':[]}
-    atomic_json(journal_path,journal)
-    def save():atomic_json(journal_path,journal)
+        r = records[address]
+        agent = r.get("agent")
+        args = (
+            [agent, "resume", r["ref"]]
+            if agent == "codex"
+            else ["claude", "--resume", r["ref"]]
+            if agent == "claude"
+            else ["pi", "--session", r["ref"]]
+            if agent == "pi"
+            else []
+        )
+        if args:
+            launches[address] = agent_launch(args, r["cwd"])
+    journal = {
+        "snapshot": s["id"],
+        "session": session,
+        "state": "building",
+        "workspaces": [],
+        "panes": {},
+        "started": [],
+    }
+    atomic_json(journal_path, journal)
+
+    def save():
+        atomic_json(journal_path, journal)
+
     def creation_args(address):
-        args=['--cwd',records[address]['cwd'],'--no-focus']
-        if address in launches:args+=['--env',launches[address][1]]
+        args = ["--cwd", records[address]["cwd"], "--no-focus"]
+        if address in launches:
+            args += ["--env", launches[address][1]]
         return args
-    def build(tree,pane):
-        if 'terminal' in tree:
-            journal['panes'][tree['terminal']]=pane;save();return
-        second=tui_call(session,'pane','split','--pane',pane,'--direction',tree['direction'],
-                        '--ratio',str(tree['ratio']),*creation_args(tui_first(tree['second'])))['pane']['pane_id']
-        build(tree['first'],pane);build(tree['second'],second)
+
+    def build(tree, pane):
+        if "terminal" in tree:
+            journal["panes"][tree["terminal"]] = pane
+            save()
+            return
+        second = tui_call(
+            session,
+            "pane",
+            "split",
+            "--pane",
+            pane,
+            "--direction",
+            tree["direction"],
+            "--ratio",
+            str(tree["ratio"]),
+            *creation_args(tui_first(tree["second"])),
+        )["pane"]["pane_id"]
+        build(tree["first"], pane)
+        build(tree["second"], second)
+
     try:
         for workspace in work:
-            first=workspace['tabs'][0]
-            made=tui_call(session,'workspace','create','--label',workspace['name'],*creation_args(tui_first(first['tree'])))
-            wid=made['workspace']['workspace_id'];journal['workspaces'].append(wid);save()
-            for i,tab in enumerate(workspace['tabs']):
-                created=made if i==0 else tui_call(session,'tab','create','--workspace',wid,'--label',tab['name'],*creation_args(tui_first(tab['tree'])))
-                if i==0 and tab['name']:tui_call(session,'tab','rename',created['tab']['tab_id'],tab['name'])
-                build(tab['tree'],created['root_pane']['pane_id'])
-        journal['state']='starting';save()
-        for i,address in enumerate(used):
-            r=records[address]
-            if not r.get('agent'):continue
+            first = workspace["tabs"][0]
+            made = tui_call(
+                session,
+                "workspace",
+                "create",
+                "--label",
+                workspace["name"],
+                *creation_args(tui_first(first["tree"])),
+            )
+            wid = made["workspace"]["workspace_id"]
+            journal["workspaces"].append(wid)
+            save()
+            for i, tab in enumerate(workspace["tabs"]):
+                created = (
+                    made
+                    if i == 0
+                    else tui_call(
+                        session,
+                        "tab",
+                        "create",
+                        "--workspace",
+                        wid,
+                        "--label",
+                        tab["name"],
+                        *creation_args(tui_first(tab["tree"])),
+                    )
+                )
+                if i == 0 and tab["name"]:
+                    tui_call(
+                        session,
+                        "tab",
+                        "rename",
+                        created["tab"]["tab_id"],
+                        tab["name"],
+                    )
+                build(tab["tree"], created["root_pane"]["pane_id"])
+        journal["state"] = "starting"
+        save()
+        for i, address in enumerate(used):
+            r = records[address]
+            if not r.get("agent"):
+                continue
             # Recheck immediately before launching; never type into old/existing panes.
-            if s['boot_id']==boot_id() and r.get('foreground_birth') and process_birth(r.get('foreground_pid'))==r['foreground_birth']:
-                raise SessionError(address+': original agent is still running')
-            native=launches[address][3:]
-            tui_call(session,'agent','start','hctl-'+s['id'][:8]+'-'+str(i),'--kind',r['agent'],
-                     '--pane',journal['panes'][address],'--',*native)
-            journal['started'].append(address);save()
-        journal['state']='complete';save()
+            if (
+                s["boot_id"] == boot_id()
+                and r.get("foreground_birth")
+                and process_birth(r.get("foreground_pid"))
+                == r["foreground_birth"]
+            ):
+                raise SessionError(
+                    address + ": original agent is still running"
+                )
+            native = launches[address][3:]
+            tui_call(
+                session,
+                "agent",
+                "start",
+                "hctl-" + s["id"][:8] + "-" + str(i),
+                "--kind",
+                r["agent"],
+                "--pane",
+                journal["panes"][address],
+                "--",
+                *native,
+            )
+            journal["started"].append(address)
+            save()
+        journal["state"] = "complete"
+        save()
     except Exception as error:
-        journal['state']='incomplete';save()
-        raise SessionError('TUI restore stopped; created panes were preserved. Inspect '+str(journal_path)+': '+str(error)) from error
-    return {**plan,'message':'Session restored into Herdr TUI','workspaces':journal['workspaces']}
+        journal["state"] = "incomplete"
+        save()
+        raise SessionError(
+            "TUI restore stopped; created panes were preserved. Inspect "
+            + str(journal_path)
+            + ": "
+            + str(error)
+        ) from error
+    return {
+        **plan,
+        "message": "Session restored into Herdr TUI",
+        "workspaces": journal["workspaces"],
+    }
+
+
+class TuiSessions:
+    """Manage manual snapshots for one explicit or inherited TUI server.
+
+    Args:
+        session (str | None): Named server, or None for the calling TUI pane.
+
+    Raises:
+        SessionError: The selected server is unavailable or ambiguous.
+    """
+
+    def __init__(self, session=None):
+        if session:
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("HERDR_")
+            }
+            result = subprocess.run(
+                ["herdr", "session", "list", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if result.returncode:
+                raise SessionError(result.stderr.strip())
+            servers = json.loads(result.stdout)["sessions"]
+            server = next(
+                (s for s in servers if s["name"] == session and s["running"]),
+                None,
+            )
+            if not server:
+                raise SessionError("Start the TUI session first: " + session)
+            self.socket = server["socket_path"]
+        else:
+            self.socket = os.environ.get("HERDR_SOCKET_PATH")
+            if os.environ.get("HERDR_ENV") != "1" or not self.socket:
+                raise SessionError(
+                    "Run inside Herdr TUI or pass --session NAME"
+                )
+        self.socket = str(Path(self.socket).resolve())
+        self.directory = Path(self.socket).parent / "hctl-snapshots"
+
+    def call(self, method, **params):
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(65)
+            connection.connect(self.socket)
+            request = {"id": "hctl", "method": method, "params": params}
+            connection.sendall((json.dumps(request) + "\n").encode())
+            with connection.makefile("r") as stream:
+                result = json.loads(stream.readline())
+        if result.get("error"):
+            raise SessionError(result["error"]["message"])
+        return result["result"]
+
+    def snapshots(self):
+        return [
+            read_json(p)
+            for p in sorted(
+                self.directory.glob("snapshot-*.json"), reverse=True
+            )
+        ]
+
+    def process(self, pane):
+        info = self.call("pane.process_info", pane_id=pane)["process_info"]
+        processes = info.get("foreground_processes") or []
+        shell = bool(processes) and all(
+            p["pid"] == info.get("shell_pid")
+            and Path(p.get("argv0") or p.get("name", "")).name.lstrip("-")
+            in SHELLS
+            for p in processes
+        )
+        return shell, processes
+
+    @staticmethod
+    def pane_nodes(node):
+        if node["type"] == "pane":
+            yield node
+        else:
+            yield from TuiSessions.pane_nodes(node["first"])
+            yield from TuiSessions.pane_nodes(node["second"])
+
+    def save(self):
+        """Save layout and exact agent references, retaining three snapshots.
+
+        Returns:
+            dict: Snapshot counts and warnings for programs that cannot resume.
+        """
+        live = self.call("session.snapshot")["snapshot"]
+        tabs = []
+        panes = {}
+        warnings = []
+        spaces = {w["workspace_id"]: w for w in live["workspaces"]}
+        tab_names = {t["tab_id"]: t["label"] for t in live["tabs"]}
+        for tab in live["tabs"]:
+            layout = self.call("layout.export", tab_id=tab["tab_id"])["layout"]
+            # Export only layout, never launch commands or inherited environment secrets
+            for node in self.pane_nodes(layout["root"]):
+                node.pop("env", None)
+                node.pop("command", None)
+            tabs.append({**tab, "layout": layout})
+        for pane in live["panes"]:
+            key = pane["pane_id"]
+            label = f"{spaces[pane['workspace_id']]['label']} / {tab_names[pane['tab_id']]} / {key}"
+            record = {
+                "cwd": pane.get("foreground_cwd") or pane.get("cwd"),
+                "agent": None,
+                "ref": None,
+                "label": label,
+            }
+            shell, processes = self.process(key)
+            if shell and pane.get("agent"):
+                warnings.append(
+                    label + ": agent is not in the foreground; saved as a shell"
+                )
+            if not shell:
+                agent = pane.get("agent")
+                reference = pane.get("agent_session") or {}
+                try:
+                    if not processes or reference.get("agent") != agent:
+                        raise SessionError("no exact agent reference")
+                    record["ref"] = validate_ref(
+                        agent, reference.get("value") or ""
+                    )
+                    record["agent"] = agent
+                except SessionError as error:
+                    warnings.append(
+                        label + ": saved as a shell (" + str(error) + ")"
+                    )
+            panes[key] = record
+        saved = {
+            "schema": 1,
+            "id": str(uuid.uuid4()),
+            "socket": self.socket,
+            "saved_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "workspaces": live["workspaces"],
+            "tabs": tabs,
+            "panes": panes,
+            "warnings": warnings,
+        }
+        # A changing topology must not produce a snapshot with mismatched pane records
+        exported = {
+            n["pane_id"]
+            for t in tabs
+            for n in self.pane_nodes(t["layout"]["root"])
+        }
+        current = self.call("session.snapshot")["snapshot"]
+        if exported != set(panes) or {
+            p["pane_id"] for p in current["panes"]
+        } != set(panes):
+            raise SessionError(
+                "The layout changed while saving; try Save again"
+            )
+        path = self.directory / (
+            "snapshot-" + saved["saved_at"].replace(":", "-") + ".json"
+        )
+        atomic_json(path, saved)
+        for old in sorted(self.directory.glob("snapshot-*.json"), reverse=True)[
+            3:
+        ]:
+            old_id = read_json(old)["id"]
+            old.unlink()
+            (self.directory / ("restore-" + old_id + ".json")).unlink(
+                missing_ok=True
+            )
+        return {
+            "message": "Saved TUI session",
+            "spaces": len(spaces),
+            "tabs": len(tabs),
+            "panes": len(panes),
+            "warnings": warnings,
+        }
+
+    def select(self, snapshot_id=None):
+        saved = self.snapshots()
+        selected = next(
+            (s for s in saved if not snapshot_id or s["id"] == snapshot_id),
+            None,
+        )
+        if not selected:
+            raise SessionError("No saved TUI snapshot. Use Save first")
+        if selected.get("schema") != 1 or selected["socket"] != self.socket:
+            raise SessionError("Snapshot belongs to a different TUI server")
+        return selected
+
+    def plan(self, saved, journal):
+        live = self.call("session.snapshot")["snapshot"]
+        panes = {p["pane_id"]: p for p in live["panes"]}
+        tabs = {t["tab_id"] for t in live["tabs"]}
+        processes = {key: self.process(key) for key in panes}
+        pending = {
+            a["pane_id"] for a in live["agents"] if a.get("launch_pending")
+        }
+        registered = {
+            p["pane_id"]
+            for p in live["panes"]
+            if p.get("agent") and not p.get("restore_error")
+        }
+        running = {
+            (p["agent_session"]["agent"], p["agent_session"]["value"])
+            for key, p in panes.items()
+            if p.get("agent_session")
+            and (key in registered or not processes[key][0])
+        }
+        actions = []
+        seen = set()
+        for tab in saved["tabs"]:
+            tab_id = journal["tabs"].get(tab["tab_id"], tab["tab_id"])
+            for node in self.pane_nodes(tab["layout"]["root"]):
+                old_id = node["pane_id"]
+                record = saved["panes"][old_id]
+                target = journal["panes"].get(old_id, old_id)
+                item = {
+                    "pane": old_id,
+                    "target": target,
+                    "tab": tab["tab_id"],
+                    "label": record["label"],
+                }
+                reference = (
+                    (record["agent"], record["ref"])
+                    if record["agent"]
+                    else None
+                )
+                if reference and reference in seen:
+                    item.update(
+                        action="skip", reason="duplicate saved conversation"
+                    )
+                elif target in pending:
+                    item.update(
+                        action="keep", reason="agent startup is pending"
+                    )
+                elif (
+                    record["agent"]
+                    and (record["agent"], record["ref"]) in running
+                ):
+                    item.update(action="keep", reason="agent already open")
+                elif target in registered:
+                    item.update(
+                        action="keep",
+                        reason="agent is still registered in this pane",
+                    )
+                elif target in panes and not processes[target][0]:
+                    item.update(
+                        action="keep",
+                        reason="pane is busy or process state is unknown",
+                    )
+                elif target not in panes and tab_id in tabs:
+                    item.update(
+                        action="skip",
+                        reason="tab layout changed; kept your current layout",
+                    )
+                elif not record["cwd"] or not Path(record["cwd"]).is_dir():
+                    item.update(
+                        action="skip", reason="saved folder is unavailable"
+                    )
+                elif record["agent"]:
+                    try:
+                        validate_ref(record["agent"], record["ref"])
+                        item.update(action="resume", reason=record["agent"])
+                    except SessionError as error:
+                        item.update(action="skip", reason=str(error))
+                elif target in panes:
+                    item.update(action="keep", reason="shell already open")
+                else:
+                    item.update(action="shell", reason="reopen shell")
+                actions.append(item)
+                if reference:
+                    seen.add(reference)
+        for tab in saved["tabs"]:
+            tab_id = journal["tabs"].get(tab["tab_id"], tab["tab_id"])
+            group = [a for a in actions if a["tab"] == tab["tab_id"]]
+            if tab_id not in tabs and any(
+                a["action"] in ("skip", "keep") for a in group
+            ):
+                for item in group:
+                    if item["action"] in ("resume", "shell"):
+                        item.update(
+                            action="skip",
+                            reason="tab has unavailable or already-open panes",
+                        )
+        return actions
+
+    def wait_for_agent(self, pane, record):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            current = self.call("pane.get", pane_id=pane)["pane"]
+            reference = current.get("agent_session") or {}
+            shell, processes = self.process(pane)
+            if (
+                not shell
+                and processes
+                and reference.get("agent") == record["agent"]
+                and reference.get("value") == record["ref"]
+            ):
+                return "restored", record["agent"]
+            if current.get("restore_error"):
+                return "failed", current["restore_error"]
+            time.sleep(0.25)
+        return "check", "launch requested; exact session not yet confirmed"
+
+    def restore(self, saved, apply=False):
+        """Preview or restore missing tabs and agents without replacing live panes.
+
+        Args:
+            saved (dict): Snapshot returned by select().
+            apply (bool): Execute the plan when True.
+
+        Returns:
+            dict: Per-pane outcomes and save-time warnings.
+        """
+        journal_path = self.directory / ("restore-" + saved["id"] + ".json")
+        journal = read_json(
+            journal_path, {"workspaces": {}, "tabs": {}, "panes": {}}
+        )
+        actions = self.plan(saved, journal)
+        result = {
+            "message": "TUI restore preview",
+            "actions": actions,
+            "warnings": saved["warnings"],
+        }
+        if not apply:
+            return result
+        live = self.call("session.snapshot")["snapshot"]
+        workspaces = {w["workspace_id"] for w in live["workspaces"]}
+        tabs = {t["tab_id"] for t in live["tabs"]}
+        names = {w["workspace_id"]: w["label"] for w in saved["workspaces"]}
+        for tab in saved["tabs"]:
+            tab_id = journal["tabs"].get(tab["tab_id"], tab["tab_id"])
+            if tab_id in tabs:
+                continue
+            pending = [a for a in actions if a["tab"] == tab["tab_id"]]
+            if not any(a["action"] in ("shell", "resume") for a in pending):
+                continue
+            # A partial tab rebuild could move running agents or invent a different split
+            if any(a["action"] in ("skip", "keep") for a in pending):
+                for item in pending:
+                    if item["action"] in ("shell", "resume"):
+                        item.update(
+                            action="skip",
+                            reason="tab has unavailable or already-open panes",
+                        )
+                continue
+            root = copy.deepcopy(tab["layout"]["root"])
+            old_nodes = list(self.pane_nodes(root))
+            for node in old_nodes:
+                record = saved["panes"][node.pop("pane_id")]
+                node["cwd"] = record["cwd"]
+                node.pop("command", None)
+                node.pop("env", None)
+            workspace = journal["workspaces"].get(
+                tab["workspace_id"], tab["workspace_id"]
+            )
+            if workspace not in workspaces:
+                created = self.call(
+                    "workspace.create",
+                    label=names[tab["workspace_id"]],
+                    cwd=old_nodes[0]["cwd"],
+                )
+                workspace = created["workspace"]["workspace_id"]
+                journal["workspaces"][tab["workspace_id"]] = workspace
+                workspaces.add(workspace)
+                position = next(
+                    i
+                    for i, w in enumerate(saved["workspaces"])
+                    if w["workspace_id"] == tab["workspace_id"]
+                )
+                self.call(
+                    "workspace.move",
+                    workspace_id=workspace,
+                    insert_index=min(position, len(workspaces) - 1),
+                )
+            else:
+                created = self.call(
+                    "tab.create",
+                    workspace_id=workspace,
+                    label=tab["label"],
+                    cwd=old_nodes[0]["cwd"],
+                )
+            tab_id = created["tab"]["tab_id"]
+            journal["tabs"][tab["tab_id"]] = tab_id
+            atomic_json(journal_path, journal)
+            restored = self.call(
+                "layout.apply", tab_id=tab_id, root=root, tab_label=tab["label"]
+            )["layout"]
+            # Applying a layout replaces the empty tab and returns its new identity
+            tab_id = restored["tab_id"]
+            journal["tabs"][tab["tab_id"]] = tab_id
+            new_nodes = list(self.pane_nodes(restored["root"]))
+            original_nodes = list(self.pane_nodes(tab["layout"]["root"]))
+            if len(new_nodes) != len(original_nodes):
+                raise SessionError(
+                    "Unexpected restored layout; inspect the new tab before retrying"
+                )
+            for old, new in zip(original_nodes, new_nodes):
+                journal["panes"][old["pane_id"]] = new["pane_id"]
+            atomic_json(journal_path, journal)
+            # Newly created login shells may still be running their startup commands
+            for node in new_nodes:
+                deadline = time.monotonic() + 10
+                while not self.process(node["pane_id"])[0]:
+                    if time.monotonic() >= deadline:
+                        raise SessionError(
+                            "New shell is not ready; retry Restore after it finishes starting"
+                        )
+                    time.sleep(0.2)
+            tabs.add(tab_id)
+            siblings = [
+                t["tab_id"]
+                for t in saved["tabs"]
+                if t["workspace_id"] == tab["workspace_id"]
+            ]
+            live_tabs = self.call("tab.list", workspace_id=workspace)["tabs"]
+            self.call(
+                "tab.move",
+                tab_id=tab_id,
+                insert_index=min(
+                    siblings.index(tab["tab_id"]), len(live_tabs) - 1
+                ),
+            )
+            if tab["layout"]["zoomed"]:
+                focused = journal["panes"][tab["layout"]["focused_pane_id"]]
+                self.call("pane.zoom", pane_id=focused, mode="on")
+        # Re-plan after layout creation and again before every launch to respect native recovery
+        skipped = {a["pane"]: a for a in actions if a["action"] == "skip"}
+        outcomes = []
+        for old_action in actions:
+            key = old_action["pane"]
+            if key in skipped:
+                outcomes.append(skipped[key])
+                continue
+            item = next(
+                a for a in self.plan(saved, journal) if a["pane"] == key
+            )
+            if item["action"] == "resume":
+                record = saved["panes"][key]
+                agent = record["agent"]
+                args = (
+                    ["--no-daemon", "resume", record["ref"]]
+                    if agent == "codex"
+                    else ["--resume", record["ref"]]
+                    if agent == "claude"
+                    else ["--session", record["ref"]]
+                )
+                try:
+                    self.call(
+                        "agent.start",
+                        name="hctl-" + uuid.uuid4().hex[:12],
+                        kind=agent,
+                        pane_id=item["target"],
+                        args=args,
+                        timeout_ms=30000,
+                    )
+                    action, reason = self.wait_for_agent(item["target"], record)
+                    item.update(action=action, reason=reason)
+                except (SessionError, OSError) as error:
+                    item.update(action="failed", reason=str(error))
+            elif old_action["action"] == "shell" and item["action"] == "keep":
+                item.update(action="restored", reason="shell")
+            outcomes.append(item)
+        return {
+            **result,
+            "message": "TUI restore complete",
+            "actions": outcomes,
+        }
+
+
+def session_output(result):
+    print("\n" + result.get("message", "Saved session") + "\n")
+    if "panes" in result:
+        print(
+            f"{result['spaces']} spaces · {result['tabs']} tabs · {result['panes']} panes"
+        )
+    for action in result.get("actions", []):
+        if action["action"] not in ("keep", "keep-live"):
+            print(
+                f"  {action.get('label', action.get('terminal', 'Pane'))}"
+                f" — {action['action']}: {action.get('reason', action.get('agent') or '')}"
+            )
+    kept = sum(
+        a["action"] in ("keep", "keep-live") for a in result.get("actions", [])
+    )
+    if kept:
+        print(f"\n{kept} panes already open or busy; left unchanged")
+    for warning in result.get("warnings", []):
+        print("  Note: " + warning)
+    for record in result.get("unresolved", []):
+        print(f"  {record['label']} — {record['reason']}")
+    if "snapshots" in result and "panes" not in result:
+        print(
+            "SNAPSHOT                              SAVED AT                    TABS"
+        )
+        for saved in result["snapshots"]:
+            print(
+                f"{saved['id']}  {saved['saved_at'][:19]}  {saved['tabs']:>9}"
+            )
+
+
+def run_tui(args):
+    manager = TuiSessions(args.session)
+    os.umask(0o077)
+    manager.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (manager.directory / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.action == "save":
+            result = manager.save()
+        elif args.action == "list":
+            print(
+                "SNAPSHOT                              SAVED AT                    TABS"
+            )
+            for saved in manager.snapshots():
+                print(
+                    f"{saved['id']}  {saved['saved_at'][:19]}  {len(saved['tabs']):>9}"
+                )
+            if args.interactive:
+                input("\nPress Enter to close…")
+            return
+        else:
+            saved = manager.select(args.snapshot)
+            result = manager.restore(saved)
+            apply = args.action == "restore" and args.apply
+            pending = any(
+                a["action"] in ("resume", "shell") for a in result["actions"]
+            )
+            if args.interactive and args.action == "restore" and pending:
+                session_output(result)
+                apply = (
+                    input("\nRestore missing panes? [y/N] ").strip().lower()
+                    == "y"
+                )
+            if apply:
+                result = manager.restore(saved, apply=True)
+    if args.interactive:
+        session_output(result)
+        input("\nPress Enter to close…")
+    else:
+        print(json.dumps(result, indent=4))
+
 
 def parse_args(argv=None):
-    parser=argparse.ArgumentParser(description=__doc__)
-    groups=parser.add_subparsers(dest='group',required=True)
-    session=groups.add_parser('session',help='Save, list and restore agent sessions')
-    sub=session.add_subparsers(dest='action',required=True)
-    sub.add_parser('save');sub.add_parser('status');sub.add_parser('list');sub.add_parser('auto-restore')
-    p=sub.add_parser('restore');p.add_argument('--apply',action='store_true');p.add_argument('--snapshot')
-    p.add_argument('--target',choices=['app','tui'],default='app')
-    p.add_argument('--tui-session',help='Explicit named TUI session (required for --target tui)')
-    p=sub.add_parser('bind');p.add_argument('terminal');p.add_argument('--agent',choices=['codex','claude','pi'],required=True);p.add_argument('--session',required=True)
-    pane=groups.add_parser('pane',help='Control Herdr App panes')
-    panes=pane.add_subparsers(dest='action',required=True)
-    p=panes.add_parser('resize',help='Move a split boundary in 5% steps')
-    p.add_argument('direction',choices=['left','right','up','down'])
-    p.add_argument('--pane',help='Pane ID; defaults to the focused Herdr App pane')
-    return parser.parse_args(argv)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.set_defaults(tui=False, interactive=False)
+    groups = parser.add_subparsers(dest="group", required=True)
+    session = groups.add_parser(
+        "session", help="Save, list and restore agent sessions (App by default)"
+    )
+    sub = session.add_subparsers(dest="action", required=True)
+    for name in ("save", "preview", "restore", "list"):
+        action = sub.add_parser(name)
+        action.add_argument(
+            "--tui",
+            action="store_true",
+            help="Use TUI snapshots instead of App snapshots",
+        )
+        action.add_argument(
+            "--session",
+            help="With --tui: named server; defaults to the calling TUI pane",
+        )
+        mode = action.add_mutually_exclusive_group()
+        mode.add_argument(
+            "--interactive",
+            "-i",
+            action="store_true",
+            help="Readable output, restore confirmation, and Enter to close",
+        )
+        if name in ("preview", "restore"):
+            action.add_argument(
+                "--snapshot",
+                help="Snapshot ID from hctl session list (add --tui for TUI)",
+            )
+        if name == "restore":
+            mode.add_argument(
+                "--apply",
+                action="store_true",
+                help="Apply restore without an interactive prompt",
+            )
+    sub.add_parser("status")
+    sub.add_parser("auto-restore")
+    p = sub.add_parser(
+        "import", help="Import an App snapshot into a separate TUI session"
+    )
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--snapshot")
+    p.add_argument(
+        "--session",
+        required=True,
+        help="Destination TUI session; must be running without agents",
+    )
+    p = sub.add_parser("bind")
+    p.add_argument("terminal")
+    p.add_argument("--agent", choices=["codex", "claude", "pi"], required=True)
+    p.add_argument("--session", required=True)
+    pane = groups.add_parser("pane", help="Control Herdr App panes")
+    panes = pane.add_subparsers(dest="action", required=True)
+    p = panes.add_parser("resize", help="Move a split boundary in 5% steps")
+    p.add_argument("direction", choices=["left", "right", "up", "down"])
+    p.add_argument(
+        "--pane", help="Pane ID; defaults to the focused Herdr App pane"
+    )
+    args = parser.parse_args(argv)
+    if (
+        args.group == "session"
+        and args.action in ("save", "preview", "restore", "list")
+        and args.session
+        and not args.tui
+    ):
+        parser.error(
+            "--session requires --tui; use session import for App-to-TUI migration"
+        )
+    return args
 
-def main():
-    args=parse_args();os.umask(0o077);STATE.mkdir(parents=True,exist_ok=True,mode=0o700)
-    with (STATE/'.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
-        if args.group=='pane':
-            pane=args.pane or json.loads(command(['herdr-app','status'])).get('focused_pane')
-            if not pane: raise SessionError('No focused Herdr App pane; pass --pane PANE-ID')
-            out=resize_pane(pane,args.direction)
-        elif args.action=='list':
-            out={'snapshots':[summary(item) for item in saved_snapshots()]}
-        elif args.action=='save':
-            s=snapshot();atomic_json(STATE/'snapshots'/(s['saved_at'].replace(':','-')+'.json'),s);atomic_json(STATE/'latest.json',s);prune_snapshots();out=summary(s)
-        elif args.action=='bind':
-            t=get_terminal(args.terminal);fg=t.get('foreground') or {};pid=fg.get('pid');birth=process_birth(pid)
-            if agent_kind(t)!=args.agent or not birth:raise SessionError('Terminal is not running that agent')
-            ref=validate_ref(args.agent,args.session);d=read_json(STATE/'bindings.json',{})
-            d[t['address']]={'agent':args.agent,'ref':ref,'pid':pid,'birth':birth,'source':'manual binding'}
-            atomic_json(STATE/'bindings.json',d);out={'message':'Bound exact session. Save again to include it.'}
+
+def run_app(args):
+    os.umask(0o077)
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (STATE / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.group == "pane":
+            pane = args.pane or json.loads(
+                command(["herdr-app", "status"])
+            ).get("focused_pane")
+            if not pane:
+                raise SessionError(
+                    "No focused Herdr App pane; pass --pane PANE-ID"
+                )
+            out = resize_pane(pane, args.direction)
+        elif args.action == "list":
+            out = {"snapshots": [summary(item) for item in saved_snapshots()]}
+        elif args.action == "save":
+            s = snapshot()
+            atomic_json(
+                STATE
+                / "snapshots"
+                / (s["saved_at"].replace(":", "-") + ".json"),
+                s,
+            )
+            atomic_json(STATE / "latest.json", s)
+            prune_snapshots()
+            out = summary(s)
+        elif args.action == "bind":
+            t = get_terminal(args.terminal)
+            fg = t.get("foreground") or {}
+            pid = fg.get("pid")
+            birth = process_birth(pid)
+            if agent_kind(t) != args.agent or not birth:
+                raise SessionError("Terminal is not running that agent")
+            ref = validate_ref(args.agent, args.session)
+            d = read_json(STATE / "bindings.json", {})
+            d[t["address"]] = {
+                "agent": args.agent,
+                "ref": ref,
+                "pid": pid,
+                "birth": birth,
+                "source": "manual binding",
+            }
+            atomic_json(STATE / "bindings.json", d)
+            out = {"message": "Bound exact session. Save again to include it."}
         else:
-            s=selected_snapshot(args.snapshot if args.action=='restore' else None)
-            if not s:out={'message':'No saved session yet'}
-            elif args.action=='status':out=summary(s)
-            elif args.action=='restore' and args.target=='tui':out=restore_tui(s,args.tui_session,args.apply)
-            else:out=restore(s, True, automatic=True) if args.action=='auto-restore' else restore(s,args.apply)
-        if args.action in ('save', 'status'):
-            out['snapshots'] = [summary(item) for item in saved_snapshots()]
+            s = selected_snapshot(
+                args.snapshot
+                if args.action in ("restore", "preview", "import")
+                else None
+            )
+            if not s:
+                out = {"message": "No saved session yet"}
+            elif args.action == "status":
+                out = summary(s)
+            elif args.action == "import":
+                out = import_tui(s, args.session, args.apply)
+            elif args.action == "preview":
+                out = restore(s)
+            elif args.action == "restore" and args.interactive:
+                out = restore(s)
+                if any(
+                    a["action"] in ("resume", "shell")
+                    for a in out.get("actions", [])
+                ):
+                    session_output(out)
+                    if (
+                        input("\nRestore missing panes? [y/N] ").strip().lower()
+                        == "y"
+                    ):
+                        out = restore(s, apply=True)
+            else:
+                out = (
+                    restore(s, True, automatic=True)
+                    if args.action == "auto-restore"
+                    else restore(s, args.apply)
+                )
+        if args.action in ("save", "status"):
+            out["snapshots"] = [summary(item) for item in saved_snapshots()]
+    if args.interactive:
+        session_output(out)
+        input("\nPress Enter to close…")
+    else:
         print(json.dumps(out))
 
-if __name__=='__main__':
-    try:main()
-    except (SessionError,ValueError,OSError,subprocess.TimeoutExpired) as e:
-        print(json.dumps({'error':str(e)}));sys.exit(1)
+
+def main():
+    args = parse_args()
+    try:
+        if args.tui:
+            run_tui(args)
+        else:
+            run_app(args)
+    except (
+        SessionError,
+        OSError,
+        ValueError,
+        subprocess.TimeoutExpired,
+    ) as error:
+        if not args.interactive:
+            raise
+        print("\nSession action failed\n\n" + str(error))
+        input("\nPress Enter to close…")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (SessionError, ValueError, OSError, subprocess.TimeoutExpired) as e:
+        print(json.dumps({"error": str(e)}))
+        sys.exit(1)

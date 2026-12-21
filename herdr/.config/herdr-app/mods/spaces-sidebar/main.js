@@ -6,7 +6,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, agents, terminals, setAgentOrder, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, notify, nextCommand, focused } from "herdr";
+import { spaces, machines, panes, agents, terminals, setAgentOrder, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, notify, nextCommand, focused, checking } from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -134,7 +134,7 @@ export default class Spaces extends View {
   }
 
   restoreSession(cx) {
-    if (!shared("session.autoRestore") || this.sessionBusy) return;
+    if (checking() || !shared("session.autoRestore") || this.sessionBusy) return;
     if (!machines().some(m => m.name === null && m.layout === "ready")) return;
     this.sessionCommand("auto-restore", cx);
   }
@@ -145,12 +145,17 @@ export default class Spaces extends View {
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const result = await exec("hctl", ["session", action]);
+        const result = await exec("hctl", ["session", action], { timeout: 180000 });
         const data = JSON.parse(result.stdout);
         if (result.code !== 0 || data.error) throw new Error(data.error || result.stderr);
         this.sessionError = "";
-        const skipped = action === "save" ? (data.unresolved?.length || 0) + (data.skipped?.length || 0) : (data.actions || []).filter(a => a.action === "skip").length;
-        if (action === "save" || data.message?.startsWith("Restored ")) notify({title: action === "save" ? "Session saved" : "Session restored", body: `${action === "save" ? `${data.spaces} spaces · ${data.tabs} tabs` : data.message}${skipped ? ` · ${skipped} skipped (see Session)` : ""}`, level: skipped ? "warning" : "info"});
+        const unresolved = action === "save" ? data.unresolved?.length || 0 : 0;
+        const skipped = action === "save" ? data.skipped?.length || 0 : (data.actions || []).filter(a => a.action === "skip" || a.warning).length;
+        if (action === "save" || data.message?.startsWith("Restored ")) notify({
+          title: action === "save" ? "Session saved" : "Session restored",
+          body: `${action === "save" ? `${data.panes} panes saved · ${data.ready_agents} agents resumable` : data.message}${unresolved ? ` · ${unresolved} agents need session references` : ""}${skipped ? ` · ${skipped} skipped (see Session)` : ""}`,
+          level: skipped || unresolved ? "warning" : "info",
+        });
       } catch (error) {
         const message = String(error);
         if (action === "save" || message !== this.sessionError)

@@ -102,6 +102,51 @@ for reference and is not loaded.
 The Lua `hammerspoon` package remains available for rollback: quit Hammerspoon 2
 and open Hammerspoon. Enable only the chosen version in Login Items.
 
+### Herdr sessions
+
+Use `hctl` for custom Herdr commands:
+
+- `hctl session save` saves the App layout and exact agent references; keeps three snapshots.
+- `hctl session restore` previews the App restore; add `--apply` to execute it.
+- `hctl session list` lists snapshots; `--snapshot ID` selects one when restoring.
+
+The App's **Restore** button previews changes before applying them. Running programs
+stay untouched; missing agent references reopen as shells and are reported.
+Auto-restore only handles existing recovery panes; manually restore to reopen closed spaces.
+Snapshots and restore progress live in `~/.local/state/herdr-app-sessions`.
+
+Core 0.1.23 also resumes kept programs that support OSC 7577, including compatible Pi
+versions. The mod leaves those running programs alone. Other agents still need an
+exact session reference; it never guesses with `--last` or `--continue`.
+
+Herdr TUI 0.9.5 restores its own layout and Codex, Pi, and Claude conversations
+after a server restart, once a client attaches. Install/update the official hooks
+with `herdr integration install codex`, `herdr integration install pi`, and
+`herdr integration install claude`. The Zsh `codex` wrapper uses `--no-daemon`
+inside TUI so the integration can register new conversation IDs. Missing or
+unconfirmed references are reported; restore never guesses a conversation.
+Existing shells need `source ~/.functions.sh`; absolute executable paths bypass
+the wrapper. Herdr App keeps its usual Codex behavior.
+
+TUI's native restore handles all three agents without the App helper;
+`hctl session import --session NAME --apply` imports an App snapshot into an empty TUI,
+so it must not run after native recovery in a populated TUI.
+
+For manual **TUI** snapshots, use `hctl session save --tui`,
+`hctl session preview --tui`, and `hctl session restore --tui --apply`.
+Outside TUI, add `--session NAME`. Without `--tui`, commands use App snapshots.
+Add `--interactive` (or `-i`) for readable output, restore confirmation, and
+Enter to close. Restore without `--apply` or `-i` only previews changes.
+The shortcuts are `Ctrl+A` then `Shift+S` (save), `Shift+V` (preview), and
+`Ctrl+R` (restore with confirmation). `hctl session list --tui` lists the latest three;
+`--snapshot ID` selects one for preview or restore.
+
+TUI snapshots live in `hctl-snapshots` beside that server's socket
+(`~/.config/herdr/hctl-snapshots` for the default server). Restore reopens missing
+tabs and exact agent sessions, preserving running programs and existing layouts.
+If a pane was removed from a still-open tab, it reports the changed layout instead
+of rebuilding it. Unsupported programs are saved as shells with a warning.
+
 ### `i3-hibernate` config requires `sudo` privileges
 
 ```bash

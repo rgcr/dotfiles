@@ -75,6 +75,28 @@ path(){
 }
 
 #######################################
+# => Codex
+#######################################
+
+codex(){
+    local arg use_inline=0 use_local=0
+    [[ $# -eq 0 || "$1" == -* || "$1" == resume ]] && use_inline=1
+    # TUI's SessionStart hook needs the pane environment; the shared daemon loses it.
+    [[ ${HERDR_ENV:-} == 1 && -n ${HERDR_SOCKET_PATH:-} && -n ${HERDR_PANE_ID:-} ]] && use_local=1
+    for arg in "$@"; do
+        case "$arg" in
+            --) break ;;
+            --no-alt-screen) use_inline=0 ;;
+            --no-daemon) use_local=0 ;;
+        esac
+    done
+    local -a options=()
+    (( use_inline )) && options+=(--no-alt-screen)
+    (( use_local )) && options+=(--no-daemon)
+    command codex "${options[@]}" "$@"
+}
+
+#######################################
 # => tmux
 #######################################
 # _tmux_has_session() {

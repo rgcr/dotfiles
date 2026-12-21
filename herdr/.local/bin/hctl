@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Save and restore Herdr App/TUI sessions and resize App panes.
+"""Command-line tools for Herdr App and TUI.
+
+Save workspace layouts, restore agent sessions, and resize App panes.
 
 Examples:
     hctl session restore --apply
     hctl session save --tui --session default
-    hctl session restore --tui --session default -i
+    hctl session restore --tui --session default
 """
 
 import argparse
@@ -1842,15 +1844,21 @@ def run_tui(args):
         if args.action == "save":
             result = manager.save()
         elif args.action == "list":
-            print(
-                "SNAPSHOT                              SAVED AT                    TABS"
-            )
-            for saved in manager.snapshots():
-                print(
-                    f"{saved['id']}  {saved['saved_at'][:19]}  {len(saved['tabs']):>9}"
-                )
+            snapshots = [
+                {
+                    "id": saved["id"],
+                    "saved_at": saved["saved_at"],
+                    "tabs": len(saved["tabs"]),
+                }
+                for saved in manager.snapshots()
+            ]
             if args.interactive:
+                session_output(
+                    {"message": "TUI snapshots", "snapshots": snapshots}
+                )
                 input("\nPress Enter to close…")
+            else:
+                print(json.dumps({"snapshots": snapshots}, indent=4))
             return
         else:
             saved = manager.select(args.snapshot)
@@ -1874,16 +1882,85 @@ def run_tui(args):
         print(json.dumps(result, indent=4))
 
 
+class HelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Keep command placeholders in usage, but omit them from command lists."""
+
+    def _format_action(self, action):
+        if isinstance(action, argparse._SubParsersAction):
+            return "".join(
+                self._format_action(child) for child in action._get_subactions()
+            )
+        return super()._format_action(action)
+
+
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.set_defaults(tui=False, interactive=False)
-    groups = parser.add_subparsers(dest="group", required=True)
-    session = groups.add_parser(
-        "session", help="Save, list and restore agent sessions (App by default)"
+    parser = argparse.ArgumentParser(
+        description=(
+            "hctl — command-line tools for Herdr App and TUI.\n\n"
+            "Save workspace layouts, restore agent sessions, and resize App panes."
+        ),
+        formatter_class=HelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  hctl session save                Save Herdr App\n"
+            "  hctl session save --tui          Save Herdr TUI\n"
+            "  hctl session preview --tui       Check what would restore\n"
+            "  hctl session restore --tui       Restore with confirmation\n\n"
+            "More help: hctl session --help or hctl session restore --help"
+        ),
     )
-    sub = session.add_subparsers(dest="action", required=True)
-    for name in ("save", "preview", "restore", "list"):
-        action = sub.add_parser(name)
+    parser.set_defaults(tui=False, interactive=False)
+    groups = parser.add_subparsers(
+        dest="group", required=True, title="commands", metavar="COMMAND"
+    )
+    session = groups.add_parser(
+        "session",
+        help="Save, preview, and restore sessions",
+        description="Uses Herdr App by default. Add --tui for TUI snapshots.",
+        formatter_class=HelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  hctl session save --tui\n"
+            "  hctl session preview --tui\n"
+            "  hctl session restore --tui\n"
+            "  hctl session list --tui\n\n"
+            "For --tui outside TUI, add --session NAME. Keeps three snapshots per store.\n"
+            "In a terminal, restore asks for confirmation. Captured output is JSON;\n"
+            "restore only previews unless you add --apply."
+        ),
+    )
+    sub = session.add_subparsers(
+        dest="action", required=True, title="actions", metavar="ACTION"
+    )
+    descriptions = {
+        "save": "Save layout and agent references; keep the latest three snapshots",
+        "preview": "Show what would restore without changing the session",
+        "restore": "Restore missing panes and agents; preserve running programs",
+        "list": "List saved snapshots and their IDs",
+    }
+    for name, description in descriptions.items():
+        notes = "Uses App snapshots by default; --tui selects TUI snapshots."
+        if name == "save":
+            notes += "\nSaves what it can and reports missing agent references."
+        elif name == "restore":
+            notes += (
+                "\nUses the latest snapshot unless --snapshot ID is given.\n\n"
+                "In a terminal: shows the plan, then asks for confirmation.\n"
+                "Captured output: JSON preview only. --apply restores without prompting.\n\n"
+                "Examples:\n"
+                "  hctl session restore --tui\n"
+                "  hctl session restore --tui --snapshot ID\n"
+                "  hctl session restore --tui --session work --apply"
+            )
+        elif name == "preview":
+            notes += "\nUses the latest snapshot unless --snapshot ID is given. Never applies changes."
+        action = sub.add_parser(
+            name,
+            help=description,
+            description=description + ".",
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            epilog=notes,
+        )
         action.add_argument(
             "--tui",
             action="store_true",
@@ -1891,6 +1968,7 @@ def parse_args(argv=None):
         )
         action.add_argument(
             "--session",
+            metavar="NAME",
             help="With --tui: named server; defaults to the calling TUI pane",
         )
         mode = action.add_mutually_exclusive_group()
@@ -1898,11 +1976,12 @@ def parse_args(argv=None):
             "--interactive",
             "-i",
             action="store_true",
-            help="Readable output, restore confirmation, and Enter to close",
+            help="Force interactive mode (automatic when input and output are terminals)",
         )
         if name in ("preview", "restore"):
             action.add_argument(
                 "--snapshot",
+                metavar="ID",
                 help="Snapshot ID from hctl session list (add --tui for TUI)",
             )
         if name == "restore":
@@ -1911,29 +1990,106 @@ def parse_args(argv=None):
                 action="store_true",
                 help="Apply restore without an interactive prompt",
             )
-    sub.add_parser("status")
-    sub.add_parser("auto-restore")
-    p = sub.add_parser(
-        "import", help="Import an App snapshot into a separate TUI session"
+    sub.add_parser(
+        "status",
+        help="App: report the latest snapshot's recovery readiness",
+        description="Report resumable agents and missing references in the latest App snapshot.",
     )
-    p.add_argument("--apply", action="store_true")
-    p.add_argument("--snapshot")
+    sub.add_parser(
+        "auto-restore",
+        help="App: recover existing panes after native recovery",
+        description="Used by the App mod to recover existing panes; does not reopen closed spaces.",
+    )
+    p = sub.add_parser(
+        "import",
+        help="Copy an App snapshot into a separate TUI session",
+        description="Import an App snapshot into a running TUI session with no agents.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Preview by default; add --apply to import. Exit the original agents first.\n"
+            "This is migration, not recovery of an existing TUI session.\n\n"
+            "Example: hctl session import --session recovered --apply"
+        ),
+    )
+    p.add_argument(
+        "--apply",
+        action="store_true",
+        help="Execute the import; default is preview only",
+    )
+    p.add_argument(
+        "--snapshot",
+        metavar="ID",
+        help="App snapshot ID; defaults to the latest",
+    )
     p.add_argument(
         "--session",
         required=True,
+        metavar="NAME",
         help="Destination TUI session; must be running without agents",
     )
-    p = sub.add_parser("bind")
-    p.add_argument("terminal")
-    p.add_argument("--agent", choices=["codex", "claude", "pi"], required=True)
-    p.add_argument("--session", required=True)
-    pane = groups.add_parser("pane", help="Control Herdr App panes")
-    panes = pane.add_subparsers(dest="action", required=True)
-    p = panes.add_parser("resize", help="Move a split boundary in 5% steps")
-    p.add_argument("direction", choices=["left", "right", "up", "down"])
-    p.add_argument(
-        "--pane", help="Pane ID; defaults to the focused Herdr App pane"
+    p = sub.add_parser(
+        "bind",
+        help="App: associate a running agent with its conversation",
+        description="Record an exact conversation reference for a running App agent. Save again afterward.",
     )
+    p.add_argument(
+        "terminal", metavar="TERMINAL", help="Herdr App terminal address"
+    )
+    p.add_argument(
+        "--agent",
+        choices=["codex", "claude", "pi"],
+        required=True,
+        help="Agent running in that terminal",
+    )
+    p.add_argument(
+        "--session",
+        required=True,
+        metavar="REFERENCE",
+        help="Conversation UUID for Codex/Claude, or session .jsonl path for Pi",
+    )
+    pane = groups.add_parser(
+        "pane",
+        help="Resize split panes in Herdr App",
+        description="Adjust split panes in the local Herdr App window.",
+        formatter_class=HelpFormatter,
+        epilog=(
+            "Uses the focused pane unless --pane ID is given.\n\n"
+            "Examples:\n"
+            "  hctl pane resize right             Move the divider right\n"
+            "  hctl pane resize down --pane ID     Target a specific pane\n\n"
+            "More help: hctl pane resize --help"
+        ),
+    )
+    panes = pane.add_subparsers(
+        dest="action", required=True, title="actions", metavar="ACTION"
+    )
+    p = panes.add_parser(
+        "resize",
+        help="Move the nearest split divider in 5%% steps",
+        description="Move the nearest horizontal or vertical divider in 5% steps.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Direction moves the divider; the pane may grow or shrink depending\n"
+            "on which side it occupies. Fixed-size splits require mouse resizing.\n\n"
+            "Examples:\n"
+            "  hctl pane resize left\n"
+            "  hctl pane resize up --pane ID\n\n"
+            "Applies immediately. Returns JSON: changed is false if no divider can move."
+        ),
+    )
+    p.add_argument(
+        "direction",
+        choices=["left", "right", "up", "down"],
+        help="Direction to move the divider",
+    )
+    p.add_argument(
+        "--pane",
+        help="Pane ID; defaults to the focused Herdr App pane",
+        metavar="ID",
+    )
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv in (["session"], ["pane"]):
+        argv.append("--help")
     args = parser.parse_args(argv)
     if (
         args.group == "session"
@@ -1943,6 +2099,18 @@ def parse_args(argv=None):
     ):
         parser.error(
             "--session requires --tui; use session import for App-to-TUI migration"
+        )
+    if args.group == "session" and args.action in (
+        "save",
+        "preview",
+        "restore",
+        "list",
+    ):
+        # Captured App-mod output stays machine-readable; explicit --apply never prompts
+        args.interactive = args.interactive or (
+            not getattr(args, "apply", False)
+            and sys.stdin.isatty()
+            and sys.stdout.isatty()
         )
     return args
 

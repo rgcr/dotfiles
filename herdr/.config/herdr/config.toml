@@ -73,7 +73,7 @@ command = "herdr plugin action invoke herdr-sidebar.open-sidebar"
 [[keys.command]]
 key = "prefix+shift+s"
 type = "popup"
-command = '"$HOME/.local/bin/hctl" session save --tui -i'
+command = '"$HOME/.local/bin/hctl" session save --tui'
 width = "75%"
 height = "60%"
 description = "Save TUI session"
@@ -81,7 +81,7 @@ description = "Save TUI session"
 [[keys.command]]
 key = "prefix+shift+v"
 type = "popup"
-command = '"$HOME/.local/bin/hctl" session preview --tui -i'
+command = '"$HOME/.local/bin/hctl" session preview --tui'
 width = "75%"
 height = "70%"
 description = "Preview TUI restore"
@@ -89,7 +89,7 @@ description = "Preview TUI restore"
 [[keys.command]]
 key = "prefix+ctrl+r"
 type = "popup"
-command = '"$HOME/.local/bin/hctl" session restore --tui -i'
+command = '"$HOME/.local/bin/hctl" session restore --tui'
 width = "75%"
 height = "70%"
 description = "Restore TUI session"

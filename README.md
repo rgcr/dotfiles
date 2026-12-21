@@ -104,7 +104,8 @@ and open Hammerspoon. Enable only the chosen version in Login Items.
 
 ### Herdr sessions
 
-Use `hctl` for custom Herdr commands:
+`hctl` provides command-line tools for Herdr App and TUI: save workspace layouts,
+restore agent sessions, and resize App panes.
 
 - `hctl session save` saves the App layout and exact agent references; keeps three snapshots.
 - `hctl session restore` previews the App restore; add `--apply` to execute it.
@@ -135,8 +136,11 @@ so it must not run after native recovery in a populated TUI.
 For manual **TUI** snapshots, use `hctl session save --tui`,
 `hctl session preview --tui`, and `hctl session restore --tui --apply`.
 Outside TUI, add `--session NAME`. Without `--tui`, commands use App snapshots.
-Add `--interactive` (or `-i`) for readable output, restore confirmation, and
-Enter to close. Restore without `--apply` or `-i` only previews changes.
+Save, preview, restore, and list automatically use readable output and wait for
+Enter when both input and output are terminals. Restore asks for confirmation.
+Captured output stays JSON; restore only previews unless `--apply` is supplied.
+`--apply` runs without prompts, even in a terminal. `--interactive` (or `-i`)
+remains available to force interactive mode.
 The shortcuts are `Ctrl+A` then `Shift+S` (save), `Shift+V` (preview), and
 `Ctrl+R` (restore with confirmation). `hctl session list --tui` lists the latest three;
 `--snapshot ID` selects one for preview or restore.

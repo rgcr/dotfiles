@@ -105,10 +105,10 @@ fi
 
 # Explicit packages exclude tooling, caches and system-level hibernation
 common=(
-    ag emacs git kitty mise nvim ranger ripgrep scripts snippets
+    ag emacs git herdr kitty mise nvim ranger ripgrep scripts snippets
     tmux uctags vim yazi zsh
 )
-mac=(hammerspoon hammerspoon2 herdr skhd slate)
+mac=(hammerspoon hammerspoon2 skhd slate)
 linux=(i3 mate rofi sway swaync systemd waybar wofi)
 allowed=("${common[@]}" "${mac[@]}" "${linux[@]}")
 
@@ -140,6 +140,11 @@ stow_args=(
     --dir "$repo_dir" --target "$target_home"
     '--ignore=(^|/)(node_modules|__pycache__|\.DS_Store)$'
 )
+
+# The tracked Herdr App shortcuts use the macOS Command key.
+if [[ $platform == linux ]]; then
+    stow_args+=('--ignore=^\.config/herdr-app/keys\.json$')
+fi
 
 if [[ $action == uninstall ]]; then
     stow "${stow_args[@]}" --simulate --delete "${packages[@]}"

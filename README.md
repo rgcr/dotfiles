@@ -61,10 +61,10 @@ Or deploy all normal home dotfiles with:
 stow --no-folding -d . -t ~ -vD <config>
 ```
 
-### To remove all configs
+### To remove the default packages for this platform
 
 ```bash
-stow --no-folding -d . -t ~ -vD *
+./deploy.sh uninstall
 ```
 
 Run `./deploy.sh` with no parameters to show usage.
@@ -98,18 +98,21 @@ disk after 30 minutes so the session can survive a drained battery. This require
 working Linux hibernation support, including a swap partition or swap file
 configured as the kernel resume device.
 
-# Portable deployment
+## Portable deployment
+
+This checkout works on its own or inside a dotfiles collection. Bash and GNU
+Stow are required. Make is optional.
 
 Run `make help`, `make check`, `make deploy`, or `make doctor` from this checkout.
-Use `make -C /path/to/checkout ...` from elsewhere. The checkout can be standalone
-or inside a dotfiles collection. `TARGET=/existing/home` changes the target home;
-`PLATFORM=darwin|linux` selects package defaults. No directory migration is required.
-The Makefile calls the self-contained `deploy.sh`; package lists live in that script.
-You can also run `./deploy.sh check`, `install`, `status`, or `uninstall`, with
-`--home /existing/home` and optional `--platform darwin|linux` / `--packages zsh tmux`.
-Requires Bash and GNU Stow; Make is optional.
-Conflicts are reported without adopting or overwriting files. Checks run before
-deployment, but applying changes is not an atomic transaction.
-See [agent instructions](AGENTS.md). In a grouped setup, the parent directory has
-its own Makefile and agent instructions.
+From elsewhere, use `make -C /path/to/checkout check`. Set `TARGET=/existing/home`
+to change the target home or `PLATFORM=darwin` or `PLATFORM=linux` to select
+platform defaults.
 
+The Makefile calls `deploy.sh`, which defines the package lists. Run it directly
+with `check`, `install`, `status`, or `uninstall`. For example, to preview two
+packages in another home directory, run
+`./deploy.sh check --home /existing/home --packages zsh tmux`.
+
+Deployment checks for conflicts before making changes and leaves conflicting
+files in place. If installation fails partway through, some links may already
+have changed. See the [agent instructions](AGENTS.md) for details.

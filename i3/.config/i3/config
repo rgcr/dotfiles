@@ -274,8 +274,8 @@ bar {
 # bindsym XF86AudioRaiseVolume exec --no-startup-id amixer set Master 4%+ # && notify-send -t 800 "Volume: $(amixer get Master | grep -Po "[0-9]+(?=%)" | tail -1)"
 # bindsym XF86AudioLowerVolume exec --no-startup-id amixer set Master 3%- # && notify-send -t 800 "Volume: $(amixer get Master | grep -Po "[0-9]+(?=%)" | tail -1)"
 # bindsym XF86AudioMute exec --no-startup-id amixer set Master toggle && notify-send -t 800 "Volume: $(amixer get Master | grep -Po "(on|off)" | tail -1)" --icon=audio-volume-medium
-# bindsym XF86MonBrightnessUp exec --no-startup-id xbacklight -inc 15
-# bindsym XF86MonBrightnessDown exec --no-startup-id xbacklight -dec 7
+bindsym XF86MonBrightnessUp exec --no-startup-id brightnessctl -q set 5%+
+bindsym XF86MonBrightnessDown exec --no-startup-id brightnessctl -q set 5%-
 # }}}
 
 # sleep
@@ -319,6 +319,7 @@ bindsym $mod+space exec --no-startup-id "rofi -show combi -combi-modi window,dru
 exec --no-startup-id feh --randomize --bg-fill /usr/share/backgrounds/gnome/*
 exec --no-startup-id compton
 exec --no-startup-id xsettingsd
+exec --no-startup-id ~/.local/bin/display-profile vivid
 exec --no-startup-id clipit
 
 # Window rules
@@ -334,4 +335,4 @@ for_window [class=.*] border pixel 2
 for_window [class=Lxappearance] floating enable sticky enable border normal
 for_window [class=Pavucontrol] floating enable sticky enable border normale
 for_window [class=Gnome-alsamixer] floating enable sticky enable border normale resize set 500 500
-for_window [class=Fim] floating enable resize set 90 ppt 90 ppt
+# for_window [class=Fim] floating enable resize set 90 ppt 90 ppt

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Adjust only the active built-in X11 display. Leave the backlight alone.
+case "${1-}" in
+    vivid)    gamma=0.90:0.90:0.90 ;;
+    balanced) gamma=0.95:0.95:0.94 ;;
+    warm)     gamma=1.00:0.97:0.91 ;;
+    reset)    gamma=1:1:1 ;;
+    *) echo "Usage: display-profile vivid|balanced|warm|reset" >&2; exit 2 ;;
+esac
+
+outputs=$(xrandr --listactivemonitors) || exit 1
+panel=$(printf '%s\n' "$outputs" | awk '$NF ~ /^eDP-/ { print $NF; exit }')
+[ -n "$panel" ] || exit 0
+exec xrandr --output "$panel" --gamma "$gamma"

@@ -1,0 +1,14 @@
+--- a/mods/picker/main.js
++++ b/mods/picker/main.js
+@@ -259,3 +259,3 @@
+       .child(
+-        h_flex().h(36).flex_none().px(10).gap(8).items_center().rounded(9).border_1().border_color(t.accent).bg(t.background)
++        h_flex().h(36).flex_none().px(10).gap(8).items_center().rounded(9).border_1().border_color(t.accent).bg(t.surface)
+           .child(svg("mods/workspace-chrome/search.svg").size(15).text_color(t.dim))
+--- a/mods/prompt/main.js
++++ b/mods/prompt/main.js
+@@ -43,3 +43,3 @@
+       .child(label("Name"))
+-      .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(this.inputFocused ? t.accent : t.input).bg(t.background).text_size(12.8).text_color(t.foreground))
++      .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(this.inputFocused ? t.accent : t.input).bg(t.surface).text_size(12.8).text_color(t.foreground))
+       .when(Boolean(p.hint), el => el.child(div().pt(6).text_size(11.5).text_color(t.dim).child(p.hint)))

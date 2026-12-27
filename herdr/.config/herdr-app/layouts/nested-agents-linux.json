@@ -82,6 +82,7 @@
               "content": {
                 "tab": "active",
                 "pane": {
+                  "veil": 0.4,
                   "header": {
                     "content": {
                       "mod": "paper-pane"

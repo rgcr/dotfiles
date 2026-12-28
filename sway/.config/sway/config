@@ -1,4 +1,4 @@
-# Sway configuration for roger. MATE remains configured separately.
+# Sway configuration
 
 set $mod Mod4
 set $left h
@@ -10,7 +10,6 @@ set $menu wofi --show drun
 
 
 font pango:DejaVu Sans 10
-# output * bg /usr/share/backgrounds/sway/Sway_Wallpaper_Blue_1920x1080.png fill
 exec_always ~/.local/bin/wallpaper set-random --quiet
 
 
@@ -25,6 +24,7 @@ workspace_layout tabbed
 # Session helpers.
 exec swaync
 exec nm-applet --indicator
+exec blueman-applet
 exec /usr/lib/mate-polkit/polkit-mate-authentication-agent-1
 exec waybar
 
@@ -38,6 +38,7 @@ exec swayidle -w \
 
 # Common applications and session commands.
 bindsym $mod+Return exec $term
+bindsym $mod+Mod1+l exec swaylock -f -c 1e1e2e
 bindsym $mod+space exec $menu
 bindsym $mod+Shift+q kill
 bindsym $mod+Shift+c reload
@@ -145,9 +146,6 @@ bindsym ctrl+Mod1+v exec copyq toggle
 
 # win + ctrl + space open nwg-drawer
 bindsym $mod+ctrl+space exec nwg-drawer
-
-# wallpaper
-# exec ~/.local/bin/wallpaper update --quiet
 
 # Arch supplies environment propagation for portals in this directory.
 include /etc/sway/config.d/*

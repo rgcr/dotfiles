@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-secrets="$HOME/.config/secrets/unsplash.env"
 wallpaper_dir="${WALLPAPER_DIR:-$HOME/Pictures/wallpapers}"
 width="${WALLPAPER_WIDTH:-}"
 height="${WALLPAPER_HEIGHT:-}"
-keep="${UNSPLASH_KEEP:-15}"
-default_query="landscape mountain beach city travel nature"
-downloaded_wallpaper=""
+command=${1:-help}
+if (( $# )); then shift; fi
+quiet=false
+if [[ ${1:-} == --quiet ]]; then
+  quiet=true
+  shift
+fi
 
 usage() {
   cat <<'USAGE'
@@ -16,183 +19,126 @@ Usage:
   wallpaper set-random [--quiet]
   wallpaper update [--quiet] [query]
 
-Commands:
-  download  Download one wallpaper from Unsplash and prune old downloads.
-  set-random
-            Set a random local wallpaper in Sway.
-  update    Download one wallpaper, then set that wallpaper in Sway.
+Use a random local image at startup. Updates download from Unsplash
+and fall back to a local image if the download fails.
 USAGE
 }
 
-load_secrets() {
-  if [ -f "$secrets" ]; then
-    set -a
-    # shellcheck disable=SC1090
-    . "$secrets"
-    set +a
-  fi
-}
+# The timer can inherit a previous desktop's name. Check live sockets first.
+desktop=
+if [[ -S ${NIRI_SOCKET:-} && -n ${WAYLAND_DISPLAY:-} ]]; then
+  desktop=niri
+elif [[ -S ${SWAYSOCK:-} ]]; then
+  desktop=sway
+elif [[ -n ${DISPLAY:-} ]] && xrandr --current >/dev/null 2>&1; then
+  desktop=i3
+fi
 
-find_sway_socket() {
-  if [ -n "${SWAYSOCK:-}" ] && [ -S "$SWAYSOCK" ]; then
-    return
-  fi
-
-  local socket
-  socket="$(find "/run/user/$(id -u)" -maxdepth 1 -name "sway-ipc.$(id -u).*.sock" 2>/dev/null | sort | tail -n 1)"
-  if [ -n "$socket" ]; then
-    export SWAYSOCK="$socket"
-  fi
-}
-
-detect_resolution() {
-  # Skip if user already set both via env
-  if [ -n "$width" ] && [ -n "$height" ]; then
-    return
-  fi
-
-  find_sway_socket
-  if [ -n "${SWAYSOCK:-}" ]; then
-    local dims
-    dims="$(swaymsg -t get_outputs 2>/dev/null \
-      | jq -r '[.[] | select(.active) | .current_mode]
-               | sort_by(.width * .height) | last
-               | "\(.width) \(.height)"' 2>/dev/null)"
-    if [ -n "$dims" ] && [ "$dims" != "null null" ]; then
-      : "${width:=${dims% *}}"
-      : "${height:=${dims#* }}"
-    fi
-  fi
-
-  # Fallback if sway isn't running
-  : "${width:=1920}"
-  : "${height:=1080}"
+resolution() {
+  case "$desktop" in
+    niri)
+      niri msg -j outputs | jq -r '[.[] | select(.current_mode != null) | .modes[.current_mode]]
+        | max_by(.width * .height) | select(.) | "\(.width) \(.height)"'
+      ;;
+    sway)
+      swaymsg -t get_outputs -r | jq -r '[.[] | select(.active) | .current_mode]
+        | max_by(.width * .height) | select(.) | "\(.width) \(.height)"'
+      ;;
+    i3)
+      xrandr --listactivemonitors | awk 'NR > 1 {
+        split($3, a, /[x\/]/)
+        if (a[1]*a[3] > area) { area=a[1]*a[3]; w=a[1]; h=a[3] }
+      } END { if (area) print w, h }'
+      ;;
+  esac
 }
 
 download_wallpaper() {
-  local quiet=false
-  if [ "${1:-}" = "--quiet" ]; then
-    quiet=true
-    shift
+  local secrets="$HOME/.config/secrets/unsplash.env"
+  if [[ -f $secrets ]]; then
+    # shellcheck disable=SC1090
+    source "$secrets"
   fi
-  local query="${1:-$default_query}"
-
-  load_secrets
-  if [ -z "${UNSPLASH_ACCESS_KEY:-}" ]; then
+  if [[ -z ${UNSPLASH_ACCESS_KEY:-} ]]; then
     $quiet || echo "UNSPLASH_ACCESS_KEY is missing. Add it to $secrets." >&2
     return 1
   fi
 
-  detect_resolution
-
-  mkdir -p "$wallpaper_dir"
-
-  local response image_url photo_id target
-  response="$(
-    curl -fsSG "https://api.unsplash.com/photos/random" \
-      -H "Authorization: Client-ID $UNSPLASH_ACCESS_KEY" \
-      --data-urlencode "query=$query" \
-      --data-urlencode "orientation=landscape" \
-      --data-urlencode "content_filter=high"
-  )"
-
-  image_url="$(
-    jq -r --arg width "$width" --arg height "$height" \
-      '.urls.raw + "&w=" + $width + "&h=" + $height + "&fit=crop&crop=entropy"' \
-      <<<"$response"
-  )"
-
-  photo_id="$(jq -r '.id' <<<"$response")"
+  local query=${1:-landscape mountain beach city travel nature}
+  local w h response image_url photo_id target tmp
+  read -r w h < <(resolution) || true
+  width=${width:-${w:-1920}}
+  height=${height:-${h:-1080}}
+  mkdir -p "$wallpaper_dir" || return 1
+  response=$(curl -fsSG --retry 1 --max-time 15 "https://api.unsplash.com/photos/random" \
+    -H "Authorization: Client-ID $UNSPLASH_ACCESS_KEY" \
+    --data-urlencode "query=$query" \
+    --data-urlencode "orientation=landscape" \
+    --data-urlencode "content_filter=high") || return 1
+  image_url=$(jq -er --arg width "$width" --arg height "$height" \
+    '.urls.raw + "&w=" + $width + "&h=" + $height + "&fit=crop&crop=entropy"' \
+    <<<"$response") || return 1
+  photo_id=$(jq -er '.id' <<<"$response") || return 1
+  [[ $photo_id =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
   target="$wallpaper_dir/unsplash-${photo_id}-${width}x${height}.jpg"
+  tmp=$(mktemp "$wallpaper_dir/.download.XXXXXXXX") || return 1
+  if ! curl -fsSL --retry 1 --max-time 25 "$image_url" -o "$tmp" || [[ ! -s $tmp ]] || ! mv -- "$tmp" "$target"; then
+    unlink "$tmp"
+    return 1
+  fi
+  printf '%s\n' "$target"
+}
 
-  curl -fsSL "$image_url" -o "$target"
-
-  # find "$wallpaper_dir" -maxdepth 1 -type f -name 'unsplash-*.jpg' -printf '%T@ %p\n' \
-  #   | sort -rn \
-  #   | awk -v keep="$keep" 'NR > keep { $1 = ""; sub(/^ /, ""); print }' \
-  #   | xargs -r rm -f
-
-  downloaded_wallpaper="$target"
-  $quiet || printf 'Downloaded -> %s\n' "$target"
+random_wallpaper() {
+  [[ -d $wallpaper_dir ]] || return 1
+  find "$wallpaper_dir" -type f -size +0c \
+    \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' \) \
+    -print0 | shuf -z -n 1 | tr -d '\000'
 }
 
 set_wallpaper() {
-  local quiet=false
-  if [ "${1:-}" = "--quiet" ]; then
-    quiet=true
-    shift
-  fi
-
-  local selected="${1:-}"
-
-  if [ -z "$selected" ]; then
-    $quiet || echo "No wallpapers found in $wallpaper_dir" >&2
-    return 1
-  fi
-
-  find_sway_socket
-  if [ -z "${SWAYSOCK:-}" ]; then
-    $quiet || echo "SWAYSOCK is missing; cannot set wallpaper." >&2
-    return 1
-  fi
-
-  if $quiet; then
-    swaymsg output "*" bg "$selected" stretch >/dev/null 2>&1
-  else
-    swaymsg output "*" bg "$selected" stretch >/dev/null
-  fi
+  local selected=$1
+  case "$desktop" in
+    i3) feh --no-fehbg --bg-fill "$selected" ;;
+    sway) swaymsg output '*' bg "\"$selected\"" stretch >/dev/null ;;
+    niri)
+      # Give swaybg its own lifetime beyond the timer's oneshot service.
+      local unit=wallpaper-niri.service
+      if systemctl --user is-active --quiet "$unit"; then
+        systemctl --user stop "$unit"
+      fi
+      systemd-run --user --quiet --collect --unit="$unit" \
+        --setenv="WAYLAND_DISPLAY=$WAYLAND_DISPLAY" \
+        -- swaybg -i "$selected" -m fill
+      ;;
+  esac
   $quiet || printf 'Set -> %s\n' "$selected"
 }
 
-set_random_wallpaper() {
-  local quiet=false
-  if [ "${1:-}" = "--quiet" ]; then
-    quiet=true
-    shift
-  fi
-
-  local selected
-  selected="$(
-    find "$wallpaper_dir" -type f \
-      \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' \) \
-      | shuf -n 1
-  )"
-
-  if $quiet; then
-    set_wallpaper --quiet "$selected"
-  else
-    set_wallpaper "$selected"
-  fi
-}
-
-command="${1:-}"
-if [ -n "$command" ]; then
-  shift
-fi
-
 case "$command" in
   download)
-    download_wallpaper "$@"
+    selected=$(download_wallpaper "$@")
+    $quiet || printf 'Downloaded -> %s\n' "$selected"
     ;;
-  set-random)
-    set_random_wallpaper "$@"
-    ;;
-  update)
-    quiet_arg=""
-    if [ "${1:-}" = "--quiet" ]; then
-      quiet_arg="--quiet"
+  set-random|update)
+    if [[ -z $desktop ]]; then
+      $quiet && exit 0
+      echo "No active i3, Sway or Niri display." >&2
+      exit 1
     fi
-    download_wallpaper "$@" || true
-    if [ -n "$downloaded_wallpaper" ]; then
-      set_wallpaper ${quiet_arg:+"$quiet_arg"} "$downloaded_wallpaper" || true
+    selected=
+    if [[ $command == update ]]; then
+      selected=$(download_wallpaper "$@") || selected=
     fi
+    if [[ -z $selected ]]; then
+      selected=$(random_wallpaper) || selected=
+    fi
+    if [[ -z $selected ]]; then
+      $quiet || echo "No wallpapers found in $wallpaper_dir" >&2
+      exit 1
+    fi
+    set_wallpaper "$selected"
     ;;
-  -h|--help|help|"")
-    usage
-    ;;
-  *)
-    echo "Unknown command: $command" >&2
-    usage >&2
-    exit 2
-    ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
 esac

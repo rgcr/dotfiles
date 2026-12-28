@@ -3,8 +3,8 @@
     "position": "top",
     "height": 32,
     "spacing": 6,
-    "modules-left": ["sway/workspaces", "sway/mode"],
-    "modules-center": ["sway/window"],
+    "modules-left": ["sway/workspaces", "sway/mode", "niri/workspaces"],
+    "modules-center": ["sway/window", "niri/window"],
     "modules-right": ["tray", "network", "pulseaudio", "backlight", "battery", "clock", "custom/swaync"],
     "sway/workspaces": {
         "disable-scroll": true,

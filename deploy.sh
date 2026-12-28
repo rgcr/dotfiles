@@ -109,8 +109,8 @@ common=(
     tmux uctags vim yazi zsh
 )
 mac=(hammerspoon hammerspoon2 skhd slate)
-linux=(i3 mate rofi sway swaync systemd waybar wofi)
-allowed=("${common[@]}" "${mac[@]}" "${linux[@]}")
+linux=(i3 niri rofi sway swaync systemd waybar wofi)
+allowed=("${common[@]}" "${mac[@]}" "${linux[@]}" mate)
 
 if [[ ${#packages[@]} -eq 0 ]]; then
     packages=("${common[@]}")

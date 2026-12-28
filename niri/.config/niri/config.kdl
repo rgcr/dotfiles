@@ -1,0 +1,14 @@
+// Use the Arch package defaults for navigation, media keys and Waybar.
+include "/usr/share/doc/niri/default-config.kdl"
+
+spawn-sh-at-startup "$HOME/.local/bin/wallpaper set-random --quiet"
+spawn-at-startup "swaync"
+spawn-at-startup "/usr/lib/mate-polkit/polkit-mate-authentication-agent-1"
+spawn-at-startup "swayidle" "-w" "timeout" "300" "swaylock -f -c 1e1e2e" "before-sleep" "swaylock -f -c 1e1e2e"
+
+binds {
+    Mod+Return { spawn "kitty"; }
+    Mod+D { spawn "wofi" "--show" "drun"; }
+    Mod+Space { spawn "wofi" "--show" "drun"; }
+    Mod+Shift+Q { close-window; }
+}

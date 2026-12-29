@@ -287,6 +287,9 @@ bindsym $mod+Mod1+l exec --no-startup-id loginctl lock-session
 # rofi
 bindsym $mod+space exec --no-startup-id "rofi -show combi -combi-modi window,drun -show-icons"
 
+# Launchpad Lite (optional)
+bindsym $mod+Ctrl+Mod1+space exec --no-startup-id test -x ~/.local/bin/launchpad-lite && exec ~/.local/bin/launchpad-lite
+
 # Session startup
 exec --no-startup-id sh ~/.config/i3/session.sh
 exec --no-startup-id ~/.local/bin/wallpaper set-random --quiet

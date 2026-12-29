@@ -144,8 +144,8 @@ for_window [class="CopyQ"] floating enable, move position cursor, move down 30 p
 exec copyq --start-server
 bindsym ctrl+Mod1+v exec copyq toggle
 
-# win + ctrl + space open nwg-drawer
-bindsym $mod+ctrl+space exec nwg-drawer
+# Launchpad Lite (optional)
+bindsym $mod+Ctrl+Mod1+space exec test -x ~/.local/bin/launchpad-lite && exec ~/.local/bin/launchpad-lite
 
 # Arch supplies environment propagation for portals in this directory.
 include /etc/sway/config.d/*
